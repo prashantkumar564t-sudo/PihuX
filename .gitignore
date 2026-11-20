@@ -1,0 +1,52 @@
+# Environment variables & secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.cert
+*.crt
+
+# SQLite databases & runtime persistence
+data/
+workspace/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Distribution builds, archives & compiled binaries
+dist/
+bin/
+/pihux
+/pihux.exe
+/pihux-termux-arm64
+/pihux_raw
+*.exe
+*.zip
+*.tar.gz
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.venv/
+venv/
+env/
+ENV/
+
+# IDE, editor & OS metadata
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+*.tmp
+tmp/
+scratch/
+jobs_state.json

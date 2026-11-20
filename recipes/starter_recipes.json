@@ -1,0 +1,32 @@
+[
+  {
+    "name": "notebooklm_pipeline",
+    "trigger_keywords": "notebooklm audio podcast summarize documents research notes",
+    "execution_steps": "1. Extract text from target files\n2. Prepare markdown brief\n3. Invoke worker browser_cdp or export to NotebookLM intake directory",
+    "metadata": "{\"category\":\"research\",\"version\":\"1.0\",\"author\":\"PihuX\"}"
+  },
+  {
+    "name": "gdrive_sync",
+    "trigger_keywords": "gdrive google drive cloud sync backup remote files",
+    "execution_steps": "1. Inspect local changes\n2. Package changed files using worker auto_backup\n3. Sync with Google Drive remote mount or API",
+    "metadata": "{\"category\":\"cloud_sync\",\"version\":\"1.0\",\"author\":\"PihuX\"}"
+  },
+  {
+    "name": "system_health_audit",
+    "trigger_keywords": "health system audit status ram memory cpu battery disk",
+    "execution_steps": "1. Run internal SOP system_health check\n2. Check battery status\n3. Inspect queue backlogs in inbound.db and outbound.db",
+    "metadata": "{\"category\":\"diagnostics\",\"version\":\"1.0\",\"author\":\"PihuX\"}"
+  },
+  {
+    "name": "downloads_cleaner",
+    "trigger_keywords": "downloads clean organize tidy files folders sort",
+    "execution_steps": "1. Locate user Downloads folder\n2. Invoke worker folder_organizer on Downloads path\n3. Report categorized file counts",
+    "metadata": "{\"category\":\"file_management\",\"version\":\"1.0\",\"author\":\"PihuX\"}"
+  },
+  {
+    "name": "github_recipe_sync",
+    "trigger_keywords": "github recipes sync update manifest pull download",
+    "execution_steps": "1. Invoke worker github_manifest_sync with configured repo\n2. Parse downloaded recipes JSON\n3. Upsert recipes into brain.db and refresh recipes_fts",
+    "metadata": "{\"category\":\"automation\",\"version\":\"1.0\",\"author\":\"PihuX\"}"
+  }
+]
