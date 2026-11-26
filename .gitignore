@@ -51,3 +51,5 @@ desktop.ini
 tmp/
 scratch/
 jobs_state.json
+contacts*.json
+mob_ip.txt

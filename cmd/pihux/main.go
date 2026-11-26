@@ -1190,6 +1190,22 @@ func main() {
 		defer orch.dbMgr.Close()
 		runOneShot(orch, query)
 
+	case "mirror":
+		mirrorCmd := flag.NewFlagSet("mirror", flag.ExitOnError)
+		mirrorCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
+		dryRun := mirrorCmd.Bool("dry-run", false, "Preview scrcpy side-window command without launching")
+		_ = mirrorCmd.Parse(os.Args[2:])
+		query := "mirror"
+		if *dryRun {
+			query += " --dry-run"
+		}
+		orch, err := initOrchestrator(*dataDir)
+		if err != nil {
+			log.Fatalf("Init failed: %v", err)
+		}
+		defer orch.dbMgr.Close()
+		runOneShot(orch, query)
+
 	case "find":
 		findCmd := flag.NewFlagSet("find", flag.ExitOnError)
 		findCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")

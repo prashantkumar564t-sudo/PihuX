@@ -283,6 +283,25 @@ func (g *Gate) MatchAndExecute(ctx context.Context, query string) (*Result, bool
 		}
 	}
 
+	// 13. mobile_mirror (Deterministic Zero-Token Live Side-Window Mirror)
+	if isMirrorQuery(q) {
+		dryRun := strings.Contains(q, "--dry-run") || strings.Contains(q, "dry-run") || strings.Contains(q, "dry run")
+		out, err := execMobileMirror(ctx, dryRun)
+		summary := out
+		if err != nil && summary == "" {
+			summary = fmt.Sprintf("Mirror launch error: %v", err)
+		}
+		return &Result{
+			SOPName:    "mobile_mirror",
+			Handled:    true,
+			ZeroTokens: true,
+			DurationMs: time.Since(t0).Milliseconds(),
+			Summary:    summary,
+			Data:       map[string]any{"output": out, "dry_run": dryRun, "zero_tokens": true},
+			ExecutedAt: time.Now().UTC().Format(time.RFC3339),
+		}, true
+	}
+
 	return nil, false
 }
 
@@ -454,6 +473,91 @@ func extractWhatsAppFile(q string) (string, string, bool) {
 func isOpenAppQuery(q string) bool {
 	clean := strings.ToLower(strings.TrimSpace(q))
 	return strings.HasPrefix(clean, "open ") || strings.HasPrefix(clean, "/open ")
+}
+
+func isMirrorQuery(q string) bool {
+	clean := strings.ToLower(strings.TrimSpace(q))
+	return clean == "mirror" ||
+		clean == "/mirror" ||
+		strings.HasPrefix(clean, "mirror ") ||
+		strings.HasPrefix(clean, "/mirror ") ||
+		isMatch(clean, []string{"mirror phone", "mirror mobile", "screen mirror", "scrcpy"})
+}
+
+func resolveMobileTarget(bridgeDir string) string {
+	const defaultTarget = "10.234.123.210:5555"
+	normalize := func(raw string) string {
+		t := strings.TrimSpace(raw)
+		if t == "" || !strings.Contains(t, ".") {
+			return ""
+		}
+		if !strings.Contains(t, ":") {
+			return t + ":5555"
+		}
+		return t
+	}
+	if tempDir := strings.TrimSpace(os.Getenv("TEMP")); tempDir != "" {
+		if data, err := os.ReadFile(filepath.Join(tempDir, "mob_ip.txt")); err == nil {
+			if t := normalize(string(data)); t != "" {
+				return t
+			}
+		}
+	}
+	if data, err := os.ReadFile(filepath.Join(bridgeDir, "config", ".last_ip")); err == nil {
+		if t := normalize(string(data)); t != "" {
+			return t
+		}
+	}
+	return defaultTarget
+}
+
+func execMobileMirror(ctx context.Context, dryRun bool) (string, error) {
+	bridgeDir := strings.TrimSpace(os.Getenv("MOBILE_AI_BRIDGE_DIR"))
+	if bridgeDir == "" {
+		bridgeDir = strings.TrimSpace(os.Getenv("MOB_BRIDGE_DIR"))
+	}
+	if bridgeDir == "" {
+		bridgeDir = `D:\00_WORKSPACE\02_AREAS\system_and_mobile\Mobile_AI_Bridge`
+	}
+
+	scrcpyExe := `D:\00_WORKSPACE\02_AREAS\system_and_mobile\tools\scrcpy\scrcpy.exe`
+	if _, err := os.Stat(scrcpyExe); err != nil {
+		return "", fmt.Errorf("scrcpy.exe not found at %s: %w", scrcpyExe, err)
+	}
+
+	adbExe := strings.TrimSpace(os.Getenv("ADB_PATH"))
+	if adbExe == "" {
+		adbExe = `D:\00_WORKSPACE\02_AREAS\system_and_mobile\tools\scrcpy\adb.exe`
+	}
+
+	target := resolveMobileTarget(bridgeDir)
+	args := []string{
+		"-s", target,
+		"--max-size", "800",
+		"--video-bit-rate", "2M",
+		"--max-fps", "30",
+		"--always-on-top",
+		"--window-title", "Mobile-AI-Bridge",
+		"--window-x", "1120",
+		"--window-y", "40",
+	}
+
+	if dryRun {
+		return fmt.Sprintf("[DRY-RUN] %s %s", scrcpyExe, strings.Join(args, " ")), nil
+	}
+
+	if _, err := os.Stat(adbExe); err == nil {
+		connCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		_ = exec.CommandContext(connCtx, adbExe, "connect", target).Run()
+		cancel()
+	}
+
+	cmd := exec.Command(scrcpyExe, args...)
+	cmd.Dir = filepath.Dir(scrcpyExe)
+	if err := cmd.Start(); err != nil {
+		return "", fmt.Errorf("failed to start scrcpy: %w", err)
+	}
+	return fmt.Sprintf("[OK] Launched Mobile-AI-Bridge side-window mirror (%s, PID %d)", target, cmd.Process.Pid), nil
 }
 
 func extractOpenAppTarget(q string) (string, bool) {
