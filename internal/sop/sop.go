@@ -520,9 +520,12 @@ func execMobileMirror(ctx context.Context, dryRun bool) (string, error) {
 		bridgeDir = `D:\00_WORKSPACE\02_AREAS\system_and_mobile\Mobile_AI_Bridge`
 	}
 
-	scrcpyExe := `D:\00_WORKSPACE\02_AREAS\system_and_mobile\tools\scrcpy\scrcpy.exe`
+	scrcpyExe := `D:\00_WORKSPACE\02_AREAS\system_and_mobile\tools\scrcpy\scrcpy-win64-v4.1\scrcpy-win64-v4.1\scrcpy.exe`
 	if _, err := os.Stat(scrcpyExe); err != nil {
-		return "", fmt.Errorf("scrcpy.exe not found at %s: %w", scrcpyExe, err)
+		scrcpyExe = `D:\00_WORKSPACE\02_AREAS\system_and_mobile\tools\scrcpy\scrcpy.exe`
+		if _, err2 := os.Stat(scrcpyExe); err2 != nil {
+			return "", fmt.Errorf("scrcpy.exe not found: %w", err2)
+		}
 	}
 
 	adbExe := strings.TrimSpace(os.Getenv("ADB_PATH"))
@@ -538,8 +541,9 @@ func execMobileMirror(ctx context.Context, dryRun bool) (string, error) {
 		"--max-fps", "30",
 		"--always-on-top",
 		"--window-title", "Mobile-AI-Bridge",
-		"--window-x", "1120",
+		"--window-x", "1116",
 		"--window-y", "40",
+		"--window-width", "380",
 	}
 
 	if dryRun {
@@ -554,6 +558,11 @@ func execMobileMirror(ctx context.Context, dryRun bool) (string, error) {
 
 	cmd := exec.Command(scrcpyExe, args...)
 	cmd.Dir = filepath.Dir(scrcpyExe)
+	serverPath := filepath.Join(filepath.Dir(scrcpyExe), "scrcpy-server")
+	if _, err := os.Stat(serverPath); err != nil {
+		serverPath = `D:\00_WORKSPACE\02_AREAS\system_and_mobile\tools\scrcpy\scrcpy-win64-v4.1\scrcpy-win64-v4.1\scrcpy-server`
+	}
+	cmd.Env = append(os.Environ(), "ADB="+adbExe, "SCRCPY_SERVER_PATH="+serverPath)
 	if err := cmd.Start(); err != nil {
 		return "", fmt.Errorf("failed to start scrcpy: %w", err)
 	}
