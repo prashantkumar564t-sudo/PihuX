@@ -16,6 +16,7 @@ logs/
 *.db-shm
 *.sqlite
 *.sqlite3
+.last_ip
 
 # Distribution builds, archives & compiled binaries
 dist/

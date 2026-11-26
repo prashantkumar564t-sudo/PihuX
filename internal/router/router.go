@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -22,9 +23,9 @@ const (
 )
 
 // MicroPrompt is guaranteed to be under 180 tokens.
-// Token count: ~60 tokens.
+// Token count: ~80 tokens.
 const MicroPrompt = `You are PihuX Router. Route user intent to one JSON action:
-{"action":"recipe|folder_organizer|auto_backup|github_manifest_sync|browser_cdp|notebooklm_automate|direct_answer","target":"<name_or_url>","params":{...}}
+{"action":"whatsapp_send|whatsapp_file|mobile_dial|mobile_status|mobile_unlock|mobile_lock|mobile_open|mobile_swipe|sync_contacts|recipe|folder_organizer|auto_backup|github_manifest_sync|browser_cdp|notebooklm_automate|direct_answer","target":"<name_or_url>","params":{...}}
 Output strictly raw JSON without markdown or conversation.`
 
 // RouteDecision represents the structured routing outcome with exact token telemetry.
@@ -180,6 +181,29 @@ func (r *Router) Route(ctx context.Context, query string) (*RouteDecision, error
 	// 2. Pre-extract file paths and URLs into indexed slots [0, 1, ...]
 	slottedQuery, slots := r.slotExtractor.ExtractSlots(processedQuery)
 
+	// 2.5 Deterministic fast-path regex gate for telephony dial/call (prevents Ollama hallucination)
+	if isDialCommand(processedQuery) {
+		fallback := r.heuristicFallback(processedQuery)
+		if fallback != nil {
+			fallback = r.slotExtractor.ResolveSlots(fallback, slots)
+			fallback.Mode = "regex_gate"
+			fallback.Model = "deterministic"
+			if r.cfg.DBManager != nil {
+				_ = r.cfg.DBManager.RecordTokenUsage(db.TokenRecord{
+					DateIST:      db.CurrentDateIST(),
+					Mode:         "regex_gate",
+					Model:        "deterministic",
+					QueryPreview: query,
+					PromptTokens: 0,
+					OutputTokens: 0,
+					TotalTokens:  0,
+					LatencyMs:    0,
+				})
+			}
+			return fallback, nil
+		}
+	}
+
 	prompt := slottedQuery
 	var lastErr error
 
@@ -203,6 +227,20 @@ func (r *Router) Route(ctx context.Context, query string) (*RouteDecision, error
 
 			// Re-inject slots back into decision targets/parameters
 			decision = r.slotExtractor.ResolveSlots(decision, slots)
+
+			// Safety Guard: Force dry_run if user query explicitly asked for dry-run
+			lowerQ := strings.ToLower(query)
+			if strings.Contains(lowerQ, "dry-run") || strings.Contains(lowerQ, "dry run") {
+				if decision.Params == nil {
+					decision.Params = make(map[string]any)
+				}
+				decision.Params["dry_run"] = true
+			}
+			if decision.Target != "" && decision.Params != nil {
+				if _, ok := decision.Params["target"]; !ok {
+					decision.Params["target"] = decision.Target
+				}
+			}
 
 			// Update entity frame in DB if target appears to be a file or url
 			if r.cfg.DBManager != nil {
@@ -622,6 +660,28 @@ func parseAndValidateJSON(raw string) (*RouteDecision, error) {
 	if dec.Action == "" {
 		return nil, errors.New("missing 'action' in routing decision")
 	}
+
+	allowedActions := map[string]bool{
+		"whatsapp_send":        true,
+		"whatsapp_file":        true,
+		"mobile_dial":          true,
+		"mobile_status":        true,
+		"mobile_unlock":        true,
+		"mobile_lock":          true,
+		"mobile_open":          true,
+		"mobile_swipe":         true,
+		"sync_contacts":        true,
+		"folder_organizer":     true,
+		"auto_backup":          true,
+		"github_manifest_sync": true,
+		"browser_cdp":          true,
+		"notebooklm_automate":  true,
+		"recipe":               true,
+		"direct_answer":        true,
+	}
+	if !allowedActions[dec.Action] {
+		return nil, fmt.Errorf("invalid action '%s': must be one of registered actions", dec.Action)
+	}
 	if dec.Params == nil {
 		dec.Params = make(map[string]any)
 	}
@@ -631,6 +691,105 @@ func parseAndValidateJSON(raw string) (*RouteDecision, error) {
 
 func (r *Router) heuristicFallback(query string) *RouteDecision {
 	q := strings.ToLower(query)
+
+	// Mobile & WhatsApp actions
+	if strings.Contains(q, "phone status") || strings.Contains(q, "mobile status") || strings.Contains(q, "device status") || strings.Contains(q, "check phone") || strings.Contains(q, "battery") {
+		return &RouteDecision{
+			Action: "mobile_status",
+			Target: "device",
+			Params: map[string]any{},
+		}
+	}
+
+	if strings.Contains(q, "unlock phone") || strings.Contains(q, "unlock mobile") || strings.Contains(q, "phone unlock") {
+		return &RouteDecision{
+			Action: "mobile_unlock",
+			Target: "device",
+			Params: map[string]any{},
+		}
+	}
+
+	if strings.Contains(q, "lock phone") || strings.Contains(q, "lock mobile") || strings.Contains(q, "phone lock") {
+		return &RouteDecision{
+			Action: "mobile_lock",
+			Target: "device",
+			Params: map[string]any{},
+		}
+	}
+
+	if strings.Contains(q, "sync contacts") || strings.Contains(q, "sync phone contacts") || strings.Contains(q, "refresh contacts") {
+		return &RouteDecision{
+			Action: "sync_contacts",
+			Target: "contacts_master",
+			Params: map[string]any{},
+		}
+	}
+
+	if isDialCommand(q) {
+		target, dryRun := extractDialTarget(query)
+		params := map[string]any{"target": target}
+		if dryRun {
+			params["dry_run"] = true
+		}
+		return &RouteDecision{
+			Action: "mobile_dial",
+			Target: target,
+			Params: params,
+		}
+	}
+
+	if strings.Contains(q, "whatsapp") || strings.Contains(q, "wa message") || strings.Contains(q, "send wa") || strings.Contains(q, "send msg") || strings.Contains(q, "send a message") {
+		if strings.Contains(q, "file") || strings.Contains(q, "document") || strings.Contains(q, "pdf") {
+			target, filePath := extractWhatsAppFileTargetAndPath(query)
+			return &RouteDecision{
+				Action: "whatsapp_file",
+				Target: target,
+				Params: map[string]any{"target": target, "file_path": filePath},
+			}
+		}
+		target, text, dryRun := extractWhatsAppSendTargetAndText(query)
+		params := map[string]any{"target": target, "text": text}
+		if dryRun {
+			params["dry_run"] = true
+		}
+		return &RouteDecision{
+			Action: "whatsapp_send",
+			Target: target,
+			Params: params,
+		}
+	}
+
+	if strings.Contains(q, "swipe ") {
+		direction := "up"
+		if strings.Contains(q, "down") {
+			direction = "down"
+		} else if strings.Contains(q, "left") {
+			direction = "left"
+		} else if strings.Contains(q, "right") {
+			direction = "right"
+		}
+		return &RouteDecision{
+			Action: "mobile_swipe",
+			Target: "device",
+			Params: map[string]any{"direction": direction},
+		}
+	}
+
+	if strings.Contains(q, "open app") || strings.Contains(q, "launch app") {
+		app := "wa"
+		if strings.Contains(q, "settings") {
+			app = "settings"
+		} else if strings.Contains(q, "youtube") {
+			app = "yt"
+		} else if strings.Contains(q, "calc") {
+			app = "calc"
+		}
+		return &RouteDecision{
+			Action: "mobile_open",
+			Target: app,
+			Params: map[string]any{"app": app},
+		}
+	}
 
 	if strings.Contains(q, "organize") || strings.Contains(q, "clean") || strings.Contains(q, "downloads") {
 		return &RouteDecision{
@@ -677,4 +836,99 @@ func (r *Router) heuristicFallback(query string) *RouteDecision {
 		Target: "orchestrator",
 		Params: map[string]any{"query": query},
 	}
+}
+
+func extractWhatsAppSendTargetAndText(q string) (string, string, bool) {
+	dryRun := strings.Contains(strings.ToLower(q), "dry-run") || strings.Contains(strings.ToLower(q), "dry run")
+	clean := q
+	reDry := regexp.MustCompile(`(?i)(?:--dry[-_]?run\b|\b(?:send\s+a\s+)?dry[-_ ]run\b)`)
+	clean = reDry.ReplaceAllString(clean, "")
+
+	cleanVal := func(s string) string {
+		return strings.TrimSpace(strings.TrimRight(strings.TrimSpace(s), "- "))
+	}
+
+	// Pattern 1: whatsapp <target> : <msg> (e.g. whatsapp Bhaiya: hello)
+	re1 := regexp.MustCompile(`(?i)\b(?:whatsapp|wa)\s+([A-Za-z0-9_\p{Devanagari}\s]+?)\s*[:]\s*(.+)$`)
+	if m := re1.FindStringSubmatch(clean); len(m) == 3 {
+		return cleanVal(m[1]), cleanVal(m[2]), dryRun
+	}
+
+	// Pattern 2: (?:to|for) <target> saying/text/with message <msg>
+	re2 := regexp.MustCompile(`(?i)\b(?:to|for)\s+([A-Za-z0-9_\p{Devanagari}\s]+?)\s+(?:saying|text(?:ing)?|with(?:\s+the)?\s+message|msg)\s+[:"']?(.+?)["']?$`)
+	if m := re2.FindStringSubmatch(clean); len(m) == 3 {
+		target := cleanVal(m[1])
+		text := cleanVal(m[2])
+		return target, text, dryRun
+	}
+
+	// Pattern 3: (?:whatsapp|wa)\s+<target>\s+(?:saying|text)\s+<msg>
+	re3 := regexp.MustCompile(`(?i)\b(?:whatsapp|wa)\s+([A-Za-z0-9_\p{Devanagari}\s]+?)\s+(?:saying|text(?:ing)?|msg)\s+[:"']?(.+?)["']?$`)
+	if m := re3.FindStringSubmatch(clean); len(m) == 3 {
+		target := cleanVal(m[1])
+		text := cleanVal(m[2])
+		return target, text, dryRun
+	}
+
+	// Pattern 4: to <target>
+	re4 := regexp.MustCompile(`(?i)\b(?:to)\s+([A-Za-z0-9_\p{Devanagari}\s]+)`)
+	if m := re4.FindStringSubmatch(clean); len(m) == 2 {
+		target := cleanVal(m[1])
+		return target, "Hello", dryRun
+	}
+
+	// Pattern 5: whatsapp <target> <msg>
+	re5 := regexp.MustCompile(`(?i)\b(?:whatsapp|wa)\s+([A-Za-z0-9_\p{Devanagari}]+)\s+(.+)$`)
+	if m := re5.FindStringSubmatch(clean); len(m) == 3 {
+		return cleanVal(m[1]), cleanVal(m[2]), dryRun
+	}
+
+	return "contact", "Hello", dryRun
+}
+
+func isDialCommand(q string) bool {
+	clean := strings.TrimSpace(strings.ToLower(q))
+	prefixes := []string{"call ", "dial ", "ring ", "phone call ", "phone "}
+	matched := false
+	for _, p := range prefixes {
+		if strings.HasPrefix(clean, p) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return false
+	}
+	negatives := []string{"option", "function", "stack", "api", "put", "derivative", "spread", "strike", "ratio"}
+	for _, neg := range negatives {
+		if strings.Contains(clean, neg) {
+			return false
+		}
+	}
+	return true
+}
+
+func extractDialTarget(q string) (string, bool) {
+	dryRun := strings.Contains(strings.ToLower(q), "dry-run") || strings.Contains(strings.ToLower(q), "dry run")
+	clean := q
+	reDry := regexp.MustCompile(`(?i)\b(dry[- ]run|--dry-run)\b`)
+	clean = reDry.ReplaceAllString(clean, "")
+
+	re := regexp.MustCompile(`(?i)\b(?:dial|call|ring|phone(?:\s+call)?)\s+(?:to\s+)?([A-Za-z0-9_\p{Devanagari}+]+(?:\s+[A-Za-z0-9_\p{Devanagari}+]+)*)`)
+	if m := re.FindStringSubmatch(clean); len(m) == 2 {
+		target := strings.TrimSpace(m[1])
+		return target, dryRun
+	}
+	return "phone", dryRun
+}
+
+func extractWhatsAppFileTargetAndPath(q string) (string, string) {
+	re := regexp.MustCompile(`(?i)\bfile\s+([^\s]+)\s+to\s+([A-Za-z0-9_\s]+)`)
+	if m := re.FindStringSubmatch(q); len(m) == 3 {
+		filePath := strings.TrimSpace(m[1])
+		target := strings.TrimSpace(m[2])
+		target = strings.TrimSuffix(strings.TrimSuffix(target, " on whatsapp"), " via whatsapp")
+		return target, filePath
+	}
+	return "contact", ""
 }

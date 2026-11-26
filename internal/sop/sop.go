@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"time"
@@ -98,7 +99,331 @@ func (g *Gate) MatchAndExecute(ctx context.Context, query string) (*Result, bool
 		}, true
 	}
 
+	// 5. mobile_status
+	if isMatch(q, []string{"phone status", "mobile status", "check phone status", "check mobile status", "check phone", "check mobile", "phone health", "mobile health", "device status"}) {
+		out, err := execMobileBridge(ctx, "fast_ctrl.py", "info")
+		summary := out
+		if err != nil && summary == "" {
+			summary = fmt.Sprintf("Mobile check error: %v", err)
+		}
+		return &Result{
+			SOPName:    "mobile_status",
+			Handled:    true,
+			ZeroTokens: true,
+			DurationMs: time.Since(t0).Milliseconds(),
+			Summary:    summary,
+			Data:       map[string]any{"output": out, "zero_tokens": true},
+			ExecutedAt: time.Now().UTC().Format(time.RFC3339),
+		}, true
+	}
+
+	// 6. mobile_unlock
+	if isMatch(q, []string{"unlock phone", "unlock mobile", "wake phone", "wake up phone"}) {
+		out, err := execMobileBridge(ctx, "wa_ui_driver.py", "--unlock")
+		summary := out
+		if err != nil && summary == "" {
+			summary = fmt.Sprintf("Mobile unlock error: %v", err)
+		}
+		return &Result{
+			SOPName:    "mobile_unlock",
+			Handled:    true,
+			ZeroTokens: true,
+			DurationMs: time.Since(t0).Milliseconds(),
+			Summary:    summary,
+			Data:       map[string]any{"output": out, "zero_tokens": true},
+			ExecutedAt: time.Now().UTC().Format(time.RFC3339),
+		}, true
+	}
+
+	// 7. mobile_lock
+	if isMatch(q, []string{"lock phone", "lock mobile", "sleep phone"}) {
+		out, err := execMobileBridge(ctx, "wa_ui_driver.py", "--lock")
+		summary := out
+		if err != nil && summary == "" {
+			summary = fmt.Sprintf("Mobile lock error: %v", err)
+		}
+		return &Result{
+			SOPName:    "mobile_lock",
+			Handled:    true,
+			ZeroTokens: true,
+			DurationMs: time.Since(t0).Milliseconds(),
+			Summary:    summary,
+			Data:       map[string]any{"output": out, "zero_tokens": true},
+			ExecutedAt: time.Now().UTC().Format(time.RFC3339),
+		}, true
+	}
+
+	// 8. sync_contacts
+	if isMatch(q, []string{"sync contacts", "sync phone contacts", "sync mobile contacts"}) {
+		out, err := execMobileBridge(ctx, "sync_contacts.py")
+		summary := out
+		if err != nil && summary == "" {
+			summary = fmt.Sprintf("Sync contacts error: %v", err)
+		}
+		return &Result{
+			SOPName:    "sync_contacts",
+			Handled:    true,
+			ZeroTokens: true,
+			DurationMs: time.Since(t0).Milliseconds(),
+			Summary:    summary,
+			Data:       map[string]any{"output": out, "zero_tokens": true},
+			ExecutedAt: time.Now().UTC().Format(time.RFC3339),
+		}, true
+	}
+
+	// 9. mobile_dial (Deterministic Zero-Token Telephony Dispatch)
+	if isDialCommand(q) {
+		target, dryRun := extractDialTarget(query)
+		args := []string{target}
+		if dryRun {
+			args = append(args, "--dry-run")
+		}
+		out, err := execMobileBridge(ctx, "fast_dial.py", args...)
+		summary := out
+		if err != nil && summary == "" {
+			summary = fmt.Sprintf("Dial error: %v", err)
+		}
+		return &Result{
+			SOPName:    "mobile_dial",
+			Handled:    true,
+			ZeroTokens: true,
+			DurationMs: time.Since(t0).Milliseconds(),
+			Summary:    summary,
+			Data:       map[string]any{"output": out, "target": target, "dry_run": dryRun, "zero_tokens": true},
+			ExecutedAt: time.Now().UTC().Format(time.RFC3339),
+		}, true
+	}
+
+	// 10. whatsapp_file (Deterministic Zero-Token WhatsApp File Delivery)
+	if isWhatsAppFileQuery(q) {
+		target, filePath, dryRun := extractWhatsAppFile(query)
+		if target != "" && filePath != "" {
+			if _, statErr := os.Stat(filePath); statErr != nil {
+				return &Result{
+					SOPName:    "whatsapp_file",
+					Handled:    true,
+					ZeroTokens: true,
+					DurationMs: time.Since(t0).Milliseconds(),
+					Summary:    fmt.Sprintf("File not found: %s", filePath),
+					Data:       map[string]any{"error": statErr.Error(), "target": target, "file_path": filePath, "dry_run": dryRun, "zero_tokens": true},
+					ExecutedAt: time.Now().UTC().Format(time.RFC3339),
+				}, true
+			}
+			var out string
+			var err error
+			if dryRun {
+				out, err = execMobileBridge(ctx, "fast_wa.py", target, "--files", filePath, "--dry-run")
+			} else {
+				out, err = execMobileBridge(ctx, "fast_ctrl.py", "send-file", target, filePath)
+			}
+			summary := out
+			if err != nil && summary == "" {
+				summary = fmt.Sprintf("WhatsApp file error: %v", err)
+			}
+			return &Result{
+				SOPName:    "whatsapp_file",
+				Handled:    true,
+				ZeroTokens: true,
+				DurationMs: time.Since(t0).Milliseconds(),
+				Summary:    summary,
+				Data:       map[string]any{"output": out, "target": target, "file_path": filePath, "dry_run": dryRun, "zero_tokens": true},
+				ExecutedAt: time.Now().UTC().Format(time.RFC3339),
+			}, true
+		}
+	}
+
+	// 11. whatsapp_send (Deterministic Zero-Token WhatsApp Text Dispatch)
+	if isWhatsAppSendQuery(q) {
+		target, text, dryRun := extractWhatsAppSendTargetAndText(query)
+		args := []string{target}
+		if text != "" {
+			args = append(args, "--text", text)
+		}
+		if dryRun {
+			args = append(args, "--dry-run")
+		}
+		out, err := execMobileBridge(ctx, "fast_wa.py", args...)
+		summary := out
+		if err != nil && summary == "" {
+			summary = fmt.Sprintf("WhatsApp send error: %v", err)
+		}
+		return &Result{
+			SOPName:    "whatsapp_send",
+			Handled:    true,
+			ZeroTokens: true,
+			DurationMs: time.Since(t0).Milliseconds(),
+			Summary:    summary,
+			Data:       map[string]any{"output": out, "target": target, "text": text, "dry_run": dryRun, "zero_tokens": true},
+			ExecutedAt: time.Now().UTC().Format(time.RFC3339),
+		}, true
+	}
+
 	return nil, false
+}
+
+func execMobileBridge(ctx context.Context, script string, args ...string) (string, error) {
+	bridgeDir := strings.TrimSpace(os.Getenv("MOBILE_AI_BRIDGE_DIR"))
+	if bridgeDir == "" {
+		bridgeDir = strings.TrimSpace(os.Getenv("MOB_BRIDGE_DIR"))
+	}
+	if bridgeDir == "" {
+		bridgeDir = `D:\00_WORKSPACE\02_AREAS\system_and_mobile\Mobile_AI_Bridge`
+	}
+	pyExe := filepath.Join(bridgeDir, ".venv", "Scripts", "python.exe")
+	if _, err := os.Stat(pyExe); err != nil {
+		pyExe = "python"
+	}
+	scriptPath := filepath.Join(bridgeDir, script)
+	if _, err := os.Stat(scriptPath); err != nil {
+		return "", fmt.Errorf("script not found: %s", scriptPath)
+	}
+	allArgs := append([]string{scriptPath}, args...)
+	cmd := exec.CommandContext(ctx, pyExe, allArgs...)
+	cmd.Dir = bridgeDir
+	cmd.Env = append(os.Environ(), "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8")
+	out, err := cmd.CombinedOutput()
+	return strings.TrimSpace(string(out)), err
+}
+
+func isDialCommand(q string) bool {
+	clean := strings.TrimSpace(q)
+	prefixes := []string{"call ", "dial ", "ring ", "phone call ", "phone "}
+	matched := false
+	for _, p := range prefixes {
+		if strings.HasPrefix(clean, p) {
+			matched = true
+			break
+		}
+	}
+	if !matched {
+		return false
+	}
+	negatives := []string{"option", "function", "stack", "api", "put", "derivative", "spread", "strike", "ratio"}
+	for _, neg := range negatives {
+		if strings.Contains(clean, neg) {
+			return false
+		}
+	}
+	return true
+}
+
+func extractDialTarget(q string) (string, bool) {
+	dryRun := strings.Contains(strings.ToLower(q), "dry-run") || strings.Contains(strings.ToLower(q), "dry run")
+	clean := q
+	reDry := regexp.MustCompile(`(?i)(?:--dry[-_]?run\b|\b(?:send\s+a\s+)?dry[-_ ]run\b)`)
+	clean = reDry.ReplaceAllString(clean, "")
+
+	re := regexp.MustCompile(`(?i)\b(?:dial|call|ring|phone(?:\s+call)?)\s+(?:to\s+)?([A-Za-z0-9_\p{Devanagari}+]+(?:\s+[A-Za-z0-9_\p{Devanagari}+]+)*)`)
+	if m := re.FindStringSubmatch(clean); len(m) == 2 {
+		target := strings.TrimSpace(strings.TrimRight(strings.TrimSpace(m[1]), "- "))
+		return target, dryRun
+	}
+	return "phone", dryRun
+}
+
+func isWhatsAppFileQuery(q string) bool {
+	clean := strings.ToLower(strings.TrimSpace(q))
+	if strings.HasPrefix(clean, "sendfile ") || strings.HasPrefix(clean, "/sendfile ") {
+		return true
+	}
+	hasWhatsApp := strings.Contains(clean, "whatsapp") || strings.Contains(clean, "wa ") || strings.HasPrefix(clean, "wa ") || strings.HasPrefix(clean, "/wa ")
+	hasFile := strings.Contains(clean, "file ") || strings.Contains(clean, "document ") || strings.Contains(clean, "pdf ") || strings.Contains(clean, "send file")
+	return hasWhatsApp && hasFile
+}
+
+func isWhatsAppSendQuery(q string) bool {
+	clean := strings.ToLower(strings.TrimSpace(q))
+	if isWhatsAppFileQuery(clean) {
+		return false
+	}
+	if strings.HasPrefix(clean, "whatsapp ") || strings.HasPrefix(clean, "wa ") || strings.HasPrefix(clean, "/wa ") {
+		return true
+	}
+	if strings.Contains(clean, "whatsapp") || strings.Contains(clean, "wa message") || strings.Contains(clean, "send wa") {
+		return true
+	}
+	if strings.Contains(clean, "message to ") && strings.Contains(clean, "whatsapp") {
+		return true
+	}
+	return false
+}
+
+func extractWhatsAppSendTargetAndText(q string) (string, string, bool) {
+	dryRun := strings.Contains(strings.ToLower(q), "dry-run") || strings.Contains(strings.ToLower(q), "dry run")
+	clean := q
+	reDry := regexp.MustCompile(`(?i)(?:--dry[-_]?run\b|\b(?:send\s+a\s+)?dry[-_ ]run\b)`)
+	clean = reDry.ReplaceAllString(clean, "")
+
+	cleanVal := func(s string) string {
+		return strings.TrimSpace(strings.TrimRight(strings.TrimSpace(s), "- "))
+	}
+
+	// Pattern 1: whatsapp <target> : <msg> (e.g. whatsapp Bhaiya: hello)
+	re1 := regexp.MustCompile(`(?i)\b(?:whatsapp|wa)\s+([A-Za-z0-9_\p{Devanagari}\s]+?)\s*[:]\s*(.+)$`)
+	if m := re1.FindStringSubmatch(clean); len(m) == 3 {
+		return cleanVal(m[1]), cleanVal(m[2]), dryRun
+	}
+
+	// Pattern 2: (?:to|for) <target> saying/text/with message <msg>
+	re2 := regexp.MustCompile(`(?i)\b(?:to|for)\s+([A-Za-z0-9_\p{Devanagari}\s]+?)\s+(?:saying|text(?:ing)?|with(?:\s+the)?\s+message|msg)\s+[:"']?(.+?)["']?$`)
+	if m := re2.FindStringSubmatch(clean); len(m) == 3 {
+		target := cleanVal(m[1])
+		text := cleanVal(m[2])
+		return target, text, dryRun
+	}
+
+	// Pattern 3: (?:whatsapp|wa)\s+<target>\s+(?:saying|text)\s+<msg>
+	re3 := regexp.MustCompile(`(?i)\b(?:whatsapp|wa)\s+([A-Za-z0-9_\p{Devanagari}\s]+?)\s+(?:saying|text(?:ing)?|msg)\s+[:"']?(.+?)["']?$`)
+	if m := re3.FindStringSubmatch(clean); len(m) == 3 {
+		target := cleanVal(m[1])
+		text := cleanVal(m[2])
+		return target, text, dryRun
+	}
+
+	// Pattern 4: to <target>
+	re4 := regexp.MustCompile(`(?i)\b(?:to)\s+([A-Za-z0-9_\p{Devanagari}\s]+)`)
+	if m := re4.FindStringSubmatch(clean); len(m) == 2 {
+		target := cleanVal(m[1])
+		return target, "Hello", dryRun
+	}
+
+	// Pattern 5: whatsapp <target> <msg> or /wa <target> <msg>
+	re5 := regexp.MustCompile(`(?i)(?:^|\s)/?(?:whatsapp|wa)\s+([A-Za-z0-9_\p{Devanagari}]+)\s+(.+)$`)
+	if m := re5.FindStringSubmatch(clean); len(m) == 3 {
+		return cleanVal(m[1]), cleanVal(m[2]), dryRun
+	}
+
+	return "contact", "Hello", dryRun
+}
+
+func extractWhatsAppFile(q string) (string, string, bool) {
+	dryRun := strings.Contains(strings.ToLower(q), "dry-run") || strings.Contains(strings.ToLower(q), "dry run")
+	reDry := regexp.MustCompile(`(?i)(?:--dry[-_]?run\b|\b(?:send\s+a\s+)?dry[-_ ]run\b)`)
+	clean := strings.TrimSpace(reDry.ReplaceAllString(q, ""))
+
+	// Pattern 0: sendfile <target> <filepath> or /sendfile <target> <filepath>
+	re0 := regexp.MustCompile(`(?i)^/?sendfile\s+([A-Za-z0-9_\p{Devanagari}+]+)\s+(.+)$`)
+	if m := re0.FindStringSubmatch(clean); len(m) == 3 {
+		target := strings.TrimSpace(m[1])
+		filePath := strings.Trim(strings.TrimSpace(m[2]), `"'`)
+		return target, filePath, dryRun
+	}
+
+	re := regexp.MustCompile(`(?i)\b(?:file|document|doc)\s+([^\s]+)\s+to\s+([A-Za-z0-9_\p{Devanagari}\s]+)`)
+	if m := re.FindStringSubmatch(clean); len(m) == 3 {
+		filePath := strings.TrimSpace(m[1])
+		target := strings.TrimSpace(m[2])
+		target = strings.TrimSuffix(strings.TrimSuffix(target, " on whatsapp"), " via whatsapp")
+		target = strings.TrimSpace(target)
+		return target, filePath, dryRun
+	}
+	re2 := regexp.MustCompile(`(?i)(?:^|\s)/?(?:whatsapp|wa)\s+(?:file|send-file|send\s+file)\s+([^\s]+)\s+(?:to\s+)?([A-Za-z0-9_\p{Devanagari}\s]+)`)
+	if m := re2.FindStringSubmatch(clean); len(m) == 3 {
+		filePath := strings.TrimSpace(m[1])
+		target := strings.TrimSpace(m[2])
+		return target, filePath, dryRun
+	}
+	return "", "", dryRun
 }
 
 func isMatch(query string, keywords []string) bool {

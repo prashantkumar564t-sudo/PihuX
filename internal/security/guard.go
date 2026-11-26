@@ -96,9 +96,11 @@ func (g *SecurityGuard) ValidateSafePath(targetPath string) (string, error) {
 func ClassifyAction(action string) RiskTier {
 	action = strings.ToLower(strings.TrimSpace(action))
 	switch action {
-	case "system_health", "check_battery", "list_skills", "sync_github_recipes", "inspect", "direct_answer":
+	case "system_health", "check_battery", "list_skills", "sync_github_recipes", "inspect", "direct_answer",
+		"mobile_status", "sync_contacts":
 		return Tier1Safe
-	case "folder_organizer", "auto_backup", "github_manifest_sync", "browser_cdp", "recipe":
+	case "folder_organizer", "auto_backup", "github_manifest_sync", "browser_cdp", "recipe",
+		"mobile_unlock", "mobile_lock", "mobile_open", "mobile_swipe", "whatsapp_send", "whatsapp_file", "mobile_dial":
 		return Tier2Controlled
 	case "file_delete", "delete", "rm", "shell", "exec", "eval", "notebooklm_automate":
 		return Tier3Dangerous

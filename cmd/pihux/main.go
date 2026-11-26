@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"crypto/subtle"
+	"database/sql"
+	_ "embed"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -11,10 +13,14 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	_ "modernc.org/sqlite"
 
 	"pihux/internal/bridge"
 	"pihux/internal/coder"
@@ -26,6 +32,9 @@ import (
 	"pihux/internal/security"
 	"pihux/internal/sop"
 )
+
+//go:embed web/index.html
+var webUIHTML []byte
 
 const Banner = `
   ____  _ _           __  __         _  ___  
@@ -65,22 +74,14 @@ func initOrchestrator(dataDir string) (*Orchestrator, error) {
 		DBManager: mgr,
 	})
 
-	pythonBin := "python3"
+	pythonBin := "python"
 	if p, err := os.Stat("/data/data/com.termux/files/usr/bin/python3"); err == nil && !p.IsDir() {
 		pythonBin = "/data/data/com.termux/files/usr/bin/python3"
 	} else if p, err := os.Stat("/data/data/com.termux/files/usr/bin/python"); err == nil && !p.IsDir() {
 		pythonBin = "/data/data/com.termux/files/usr/bin/python"
 	}
 
-	workerPath := filepath.Join("worker", "worker.py")
-	if _, err := os.Stat(workerPath); err != nil {
-		if home, err := os.UserHomeDir(); err == nil {
-			alt := filepath.Join(home, "pihux", "worker", "worker.py")
-			if _, statErr := os.Stat(alt); statErr == nil {
-				workerPath = alt
-			}
-		}
-	}
+	workerPath := rpc.FindWorkerScript("")
 	rpcClient := rpc.NewClient(pythonBin, workerPath)
 	guard := security.NewSecurityGuard("", "")
 
@@ -125,8 +126,14 @@ func (o *Orchestrator) ExecuteQuery(ctx context.Context, query string, interacti
 			})
 		}()
 
+		var outputBody string
+		if outStr, ok := sopRes.Data["output"].(string); ok && outStr != "" && (strings.HasPrefix(sopRes.SOPName, "mobile_") || strings.HasPrefix(sopRes.SOPName, "whatsapp_")) {
+			outputBody = outStr
+		} else {
+			outputBody = string(resBytes)
+		}
 		telemetryFooter := fmt.Sprintf("\n[Route: sop | Tokens: In=0 Out=0 Total=0 | <15ms Cold Boot | %dms]", sopLatency)
-		return string(resBytes) + telemetryFooter, nil
+		return outputBody + telemetryFooter, nil
 	}
 
 	// 2. Inbound Logging with Idempotency Key (Lazily initializes SQLite on first real task)
@@ -210,7 +217,17 @@ func (o *Orchestrator) ExecuteQuery(ctx context.Context, query string, interacti
 
 	// 6. Execution based on RouteDecision
 	switch decision.Action {
-	case "folder_organizer", "auto_backup", "github_manifest_sync", "browser_cdp", "notebooklm_automate":
+	case "folder_organizer", "auto_backup", "github_manifest_sync", "browser_cdp", "notebooklm_automate",
+		"mobile_status", "mobile_unlock", "mobile_lock", "mobile_open", "mobile_swipe",
+		"whatsapp_send", "whatsapp_file", "mobile_dial", "sync_contacts":
+		if decision.Params == nil {
+			decision.Params = make(map[string]any)
+		}
+		if decision.Target != "" {
+			if _, exists := decision.Params["target"]; !exists {
+				decision.Params["target"] = decision.Target
+			}
+		}
 		// On-demand Python RPC execution (spawn -> execute -> terminate -> RAM < 10 MB)
 		rpcResp, err := o.rpcClient.Execute(ctx, decision.Action, decision.Params)
 		if err != nil {
@@ -219,7 +236,18 @@ func (o *Orchestrator) ExecuteQuery(ctx context.Context, query string, interacti
 				_, _ = o.dbMgr.RecordRecipeFailure(decision.Target)
 			}
 		} else {
-			executionOutput = string(rpcResp.Result)
+			var resultMap map[string]any
+			if jsonErr := json.Unmarshal(rpcResp.Result, &resultMap); jsonErr == nil {
+				if outStr, ok := resultMap["output"].(string); ok && outStr != "" {
+					executionOutput = outStr
+				} else if msgStr, ok := resultMap["message"].(string); ok && msgStr != "" {
+					executionOutput = msgStr
+				} else {
+					executionOutput = string(rpcResp.Result)
+				}
+			} else {
+				executionOutput = string(rpcResp.Result)
+			}
 		}
 
 	case "recipe":
@@ -265,9 +293,14 @@ func runChat(o *Orchestrator) {
 		if line == "" {
 			continue
 		}
-		if line == "exit" || line == "quit" {
+		lower := strings.ToLower(line)
+		if lower == "exit" || lower == "quit" {
 			fmt.Println("Shutting down PihuX. Goodbye!")
 			break
+		}
+		if lower == "guide" || lower == "pihux-guide" || lower == "manual" || lower == "help" {
+			printGuide()
+			continue
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -368,7 +401,230 @@ func runTokensStats(dataDir string) {
 	fmt.Println("========================================================================================")
 }
 
-func runServer(o *Orchestrator, port int) {
+func getContactsMasterDBPath() string {
+	candidates := []string{
+		`D:\00_WORKSPACE\04_SECRETS_VAULT\contacts_master.db`,
+		filepath.Join(os.Getenv("USERPROFILE"), ".pihux", "data", "contacts_master.db"),
+		filepath.Join(".", "data", "contacts_master.db"),
+	}
+	for _, c := range candidates {
+		if _, err := os.Stat(filepath.Dir(c)); err == nil {
+			return c
+		}
+	}
+	return filepath.Join(".", "data", "contacts_master.db")
+}
+
+func upsertContactsToMaster(contacts []any, source string, dbMgr *db.DBManager) (int, error) {
+	if len(contacts) == 0 {
+		return 0, nil
+	}
+	dbPath := getContactsMasterDBPath()
+	_ = os.MkdirAll(filepath.Dir(dbPath), 0755)
+
+	sqlDB, err := sql.Open("sqlite", dbPath+"?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return 0, fmt.Errorf("failed to open contacts_master.db: %w", err)
+	}
+	defer sqlDB.Close()
+
+	_, err = sqlDB.Exec(`
+		CREATE TABLE IF NOT EXISTS contacts (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			aliases TEXT DEFAULT '',
+			phone TEXT NOT NULL UNIQUE,
+			whatsapp TEXT DEFAULT '',
+			is_primary INTEGER DEFAULT 0
+		);
+		CREATE INDEX IF NOT EXISTS idx_contacts_name ON contacts(name COLLATE NOCASE);
+		CREATE INDEX IF NOT EXISTS idx_contacts_aliases ON contacts(aliases COLLATE NOCASE);
+	`)
+	if err != nil {
+		return 0, fmt.Errorf("failed to init schema in contacts_master.db: %w", err)
+	}
+
+	tx, err := sqlDB.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("failed to begin tx: %w", err)
+	}
+	defer tx.Rollback()
+
+	stmt, err := tx.Prepare(`
+		INSERT INTO contacts (name, aliases, phone, whatsapp, is_primary)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(phone) DO UPDATE SET
+			name = CASE WHEN contacts.is_primary = 1 AND excluded.is_primary = 0 THEN contacts.name ELSE excluded.name END,
+			aliases = CASE WHEN excluded.aliases != '' THEN excluded.aliases ELSE contacts.aliases END,
+			whatsapp = CASE WHEN excluded.whatsapp != '' THEN excluded.whatsapp ELSE contacts.whatsapp END,
+			is_primary = CASE WHEN excluded.is_primary = 1 THEN 1 ELSE contacts.is_primary END;
+	`)
+	if err != nil {
+		return 0, fmt.Errorf("failed to prepare upsert: %w", err)
+	}
+	defer stmt.Close()
+
+	upserted := 0
+	for _, c := range contacts {
+		cMap, ok := c.(map[string]any)
+		if !ok {
+			continue
+		}
+		name, _ := cMap["name"].(string)
+		phone, _ := cMap["phone"].(string)
+		if phone == "" {
+			continue
+		}
+		aliases, _ := cMap["aliases"].(string)
+		whatsapp, _ := cMap["whatsapp"].(string)
+		if whatsapp == "" {
+			whatsapp = phone
+		}
+		isPrimary := 0
+		if p, ok := cMap["is_primary"].(float64); ok && p > 0 {
+			isPrimary = 1
+		} else if p, ok := cMap["is_primary"].(bool); ok && p {
+			isPrimary = 1
+		} else if p, ok := cMap["is_primary"].(int); ok && p > 0 {
+			isPrimary = 1
+		}
+
+		_, err := stmt.Exec(name, aliases, phone, whatsapp, isPrimary)
+		if err == nil {
+			upserted++
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("failed to commit tx: %w", err)
+	}
+
+	// Log sync receipt in outbound.db
+	taskID := fmt.Sprintf("sync_contacts_%d", time.Now().UnixNano())
+	syncReceipt := fmt.Sprintf("Successfully upserted %d contact(s) from %s into %s", upserted, source, dbPath)
+	_, _ = dbMgr.EnqueueOutbound(taskID, syncReceipt)
+
+	return upserted, nil
+}
+
+var serverStartTime = time.Now()
+
+type sopAuditEntry struct {
+	SOPName    string `json:"sop_name"`
+	Query      string `json:"query"`
+	DryRun     bool   `json:"dry_run"`
+	DurationMs int64  `json:"duration_ms"`
+	Summary    string `json:"summary"`
+	ExecutedAt string `json:"executed_at"`
+}
+
+var (
+	sopAuditMu   sync.Mutex
+	sopAuditLogs []sopAuditEntry
+)
+
+func recordSOPAudit(entry sopAuditEntry) {
+	sopAuditMu.Lock()
+	defer sopAuditMu.Unlock()
+	sopAuditLogs = append([]sopAuditEntry{entry}, sopAuditLogs...)
+	if len(sopAuditLogs) > 20 {
+		sopAuditLogs = sopAuditLogs[:20]
+	}
+}
+
+func getRecentSOPLogs() []sopAuditEntry {
+	sopAuditMu.Lock()
+	defer sopAuditMu.Unlock()
+	out := make([]sopAuditEntry, len(sopAuditLogs))
+	copy(out, sopAuditLogs)
+	return out
+}
+
+func getADBHealth(ctx context.Context, gate *sop.Gate) map[string]any {
+	adbPath := strings.TrimSpace(os.Getenv("ADB_PATH"))
+	if adbPath == "" {
+		candidate := `D:\00_WORKSPACE\02_AREAS\system_and_mobile\tools\scrcpy\adb.exe`
+		if _, err := os.Stat(candidate); err == nil {
+			adbPath = candidate
+		} else {
+			adbPath = "adb"
+		}
+	}
+	tCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(tCtx, adbPath, "devices").CombinedOutput()
+	connected := false
+	devices := []string{}
+	if err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || strings.HasPrefix(line, "List of devices") {
+				continue
+			}
+			devices = append(devices, line)
+			if strings.HasSuffix(line, "\tdevice") || strings.Contains(line, " device") {
+				connected = true
+			}
+		}
+	}
+	res := map[string]any{
+		"connected": connected,
+		"devices":   devices,
+	}
+	if gate != nil {
+		if batRes, ok := gate.MatchAndExecute(tCtx, "check battery"); ok && batRes != nil {
+			res["battery"] = batRes.Data
+		}
+	}
+	return res
+}
+
+func getContactsDBHealth() map[string]any {
+	dbPath := getContactsMasterDBPath()
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		return map[string]any{
+			"path":   dbPath,
+			"exists": false,
+			"count":  0,
+		}
+	}
+	count := 0
+	if cdb, openErr := sql.Open("sqlite3", dbPath+"?mode=ro"); openErr == nil {
+		defer cdb.Close()
+		_ = cdb.QueryRow("SELECT COUNT(*) FROM contacts").Scan(&count)
+	}
+	return map[string]any{
+		"path":       dbPath,
+		"exists":     true,
+		"size_bytes": info.Size(),
+		"count":      count,
+	}
+}
+
+func getWatchdogHealth() map[string]any {
+	candidates := []string{}
+	if envPath := strings.TrimSpace(os.Getenv("PIHUX_WATCHDOG_STATUS_FILE")); envPath != "" {
+		candidates = append(candidates, envPath)
+	}
+	candidates = append(candidates, filepath.Join("logs", "watchdog_status.json"))
+	if exePath, err := os.Executable(); err == nil {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exePath), "..", "logs", "watchdog_status.json"))
+	}
+	for _, p := range candidates {
+		data, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var parsed map[string]any
+		if json.Unmarshal(data, &parsed) == nil {
+			return parsed
+		}
+	}
+	return nil
+}
+
+func newHTTPHandler(o *Orchestrator, peerMgr *bridge.PeerManager) http.Handler {
 	mux := http.NewServeMux()
 
 	// CORS Middleware
@@ -385,6 +641,17 @@ func runServer(o *Orchestrator, port int) {
 		}
 	}
 
+	// Embedded Web UI at GET /
+	mux.HandleFunc("/", enableCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(webUIHTML)
+	}))
+
 	mux.HandleFunc("/health", enableCORS(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
@@ -393,6 +660,104 @@ func runServer(o *Orchestrator, port int) {
 			"framework": "PihuX Production Hardened Hybrid Agent",
 			"timestamp": time.Now().UTC().Format(time.RFC3339),
 		})
+	}))
+
+	mux.HandleFunc("/api/health", enableCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		resp := map[string]any{
+			"status":      "healthy",
+			"version":     "1.1.0",
+			"uptime":      time.Since(serverStartTime).Truncate(time.Second).String(),
+			"timestamp":   time.Now().UTC().Format(time.RFC3339),
+			"adb":         getADBHealth(r.Context(), o.sopGate),
+			"contacts_db": getContactsDBHealth(),
+			"sop_logs":    getRecentSOPLogs(),
+		}
+		if wd := getWatchdogHealth(); wd != nil {
+			resp["watchdog"] = wd
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+
+	mux.HandleFunc("/api/sop", enableCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Command  string `json:"command"`
+			Target   string `json:"target"`
+			Message  string `json:"message"`
+			Filepath string `json:"filepath"`
+			Query    string `json:"query"`
+			DryRun   bool   `json:"dry_run"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid JSON payload"})
+			return
+		}
+		q := strings.TrimSpace(req.Query)
+		if q == "" {
+			cmdName := strings.ToLower(strings.TrimSpace(req.Command))
+			target := strings.TrimSpace(req.Target)
+			switch cmdName {
+			case "call":
+				if target == "" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": "target is required for call"})
+					return
+				}
+				q = "call " + target
+			case "wa":
+				if target == "" || strings.TrimSpace(req.Message) == "" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": "target and message are required for wa"})
+					return
+				}
+				q = "wa " + target + " " + strings.TrimSpace(req.Message)
+			case "sendfile":
+				if target == "" || strings.TrimSpace(req.Filepath) == "" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": "target and filepath are required for sendfile"})
+					return
+				}
+				q = "sendfile " + target + " " + strings.TrimSpace(req.Filepath)
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "unsupported command; expected call, wa, or sendfile"})
+				return
+			}
+		}
+		if req.DryRun && !strings.Contains(strings.ToLower(q), "--dry-run") {
+			q += " --dry-run"
+		}
+		sopRes, ok := o.sopGate.MatchAndExecute(r.Context(), q)
+		if !ok || sopRes == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]any{"handled": false, "error": "query did not match a zero-token SOP"})
+			return
+		}
+		recordSOPAudit(sopAuditEntry{
+			SOPName:    sopRes.SOPName,
+			Query:      q,
+			DryRun:     req.DryRun || strings.Contains(strings.ToLower(q), "--dry-run"),
+			DurationMs: sopRes.DurationMs,
+			Summary:    sopRes.Summary,
+			ExecutedAt: sopRes.ExecutedAt,
+		})
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(sopRes)
 	}))
 
 	// Cloudflare SSE Stream endpoint: GET /stream?trace_id=...
@@ -513,6 +878,24 @@ func runServer(o *Orchestrator, port int) {
 			sopRes, _ := o.sopGate.MatchAndExecute(ctx, "system health")
 			result = sopRes
 
+		case "sync_contacts":
+			rawList, _ := req.Params["contacts"].([]any)
+			source, _ := req.Params["source"].(string)
+			if source == "" {
+				source = "termux_watchdog"
+			}
+			synced, err := upsertContactsToMaster(rawList, source, o.dbMgr)
+			if err != nil {
+				rpcErr = map[string]any{"code": -32603, "message": err.Error()}
+			} else {
+				result = map[string]any{
+					"synced":  synced,
+					"source":  source,
+					"db_path": getContactsMasterDBPath(),
+					"status":  "ok",
+				}
+			}
+
 		default:
 			rpcErr = map[string]any{"code": -32601, "message": "Method not found"}
 		}
@@ -529,22 +912,28 @@ func runServer(o *Orchestrator, port int) {
 		_ = json.NewEncoder(w).Encode(resp)
 	}))
 
+	if peerMgr != nil {
+		mux.HandleFunc("/api/peer/status", enableCORS(peerMgr.HandlePeerStatusHTTP))
+		mux.HandleFunc("/api/peer/ask", enableCORS(peerMgr.HandlePeerAskHTTP))
+		mux.HandleFunc("/api/peer/sync", enableCORS(peerMgr.HandlePeerSyncHTTP))
+	}
+	return mux
+}
+
+func runServer(o *Orchestrator, port int) {
 	peerMgr := bridge.NewPeerManager("", "", o.dbMgr, func(ctx context.Context, q string) (string, error) {
 		return o.ExecuteQuery(ctx, q, false)
 	})
-
-	mux.HandleFunc("/api/peer/status", enableCORS(peerMgr.HandlePeerStatusHTTP))
-	mux.HandleFunc("/api/peer/ask", enableCORS(peerMgr.HandlePeerAskHTTP))
-	mux.HandleFunc("/api/peer/sync", enableCORS(peerMgr.HandlePeerSyncHTTP))
+	handler := newHTTPHandler(o, peerMgr)
 
 	// Start 30s background peer discovery & escalation sync loop
 	peerMgr.StartBackgroundSync(context.Background(), 30*time.Second)
 
 	addr := fmt.Sprintf(":%d", port)
-	fmt.Printf("%s\nStarting PihuX JSON-RPC HTTP Server on http://localhost%s\nCORS enabled for Web UI & Cloudflare Tunnel.\nSSE stream available at http://localhost%s/stream?trace_id=...\n", Banner, addr, addr)
+	fmt.Printf("%s\nStarting PihuX JSON-RPC HTTP Server on http://localhost%s\nWeb UI active at http://localhost%s\nCORS enabled for Web UI & Cloudflare Tunnel.\nSSE stream available at http://localhost%s/stream?trace_id=...\n[INFO] To chat in CLI, open a new terminal and run: pihux chat\n", Banner, addr, addr, addr)
 	server := &http.Server{
 		Addr:         addr,
-		Handler:      mux,
+		Handler:      handler,
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 30 * time.Second,
 	}
@@ -630,13 +1019,13 @@ func main() {
 		defer orch.dbMgr.Close()
 		runChat(orch)
 
-	case "run":
-		runCmd := flag.NewFlagSet("run", flag.ExitOnError)
+	case "run", "ask":
+		runCmd := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 		runCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
 		_ = runCmd.Parse(os.Args[2:])
 		args := runCmd.Args()
 		if len(args) == 0 {
-			fmt.Println("Usage: pihux run \"<query>\"")
+			fmt.Printf("Usage: pihux %s \"<query>\"\n", os.Args[1])
 			os.Exit(1)
 		}
 		orch, err := initOrchestrator(*dataDir)
@@ -645,6 +1034,70 @@ func main() {
 		}
 		defer orch.dbMgr.Close()
 		runOneShot(orch, strings.Join(args, " "))
+
+	case "call":
+		callCmd := flag.NewFlagSet("call", flag.ExitOnError)
+		callCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
+		dryRun := callCmd.Bool("dry-run", false, "Simulate contact lookup without dialing")
+		_ = callCmd.Parse(os.Args[2:])
+		args := callCmd.Args()
+		if len(args) == 0 {
+			fmt.Println("Usage: pihux call <phone_number_or_contact> [--dry-run]")
+			os.Exit(1)
+		}
+		target := strings.Join(args, " ")
+		query := "call " + target
+		if *dryRun {
+			query += " --dry-run"
+		}
+		orch, err := initOrchestrator(*dataDir)
+		if err != nil {
+			log.Fatalf("Init failed: %v", err)
+		}
+		defer orch.dbMgr.Close()
+		runOneShot(orch, query)
+
+	case "wa":
+		waCmd := flag.NewFlagSet("wa", flag.ExitOnError)
+		waCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
+		dryRun := waCmd.Bool("dry-run", false, "Simulate WhatsApp contact lookup without sending")
+		_ = waCmd.Parse(os.Args[2:])
+		args := waCmd.Args()
+		if len(args) < 2 {
+			fmt.Println("Usage: pihux wa <target> <message> [--dry-run]")
+			os.Exit(1)
+		}
+		query := "wa " + args[0] + " " + strings.Join(args[1:], " ")
+		if *dryRun {
+			query += " --dry-run"
+		}
+		orch, err := initOrchestrator(*dataDir)
+		if err != nil {
+			log.Fatalf("Init failed: %v", err)
+		}
+		defer orch.dbMgr.Close()
+		runOneShot(orch, query)
+
+	case "sendfile":
+		sfCmd := flag.NewFlagSet("sendfile", flag.ExitOnError)
+		sfCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
+		dryRun := sfCmd.Bool("dry-run", false, "Validate file and contact lookup without sending")
+		_ = sfCmd.Parse(os.Args[2:])
+		args := sfCmd.Args()
+		if len(args) < 2 {
+			fmt.Println("Usage: pihux sendfile <target> <filepath> [--dry-run]")
+			os.Exit(1)
+		}
+		query := "sendfile " + args[0] + " " + strings.Join(args[1:], " ")
+		if *dryRun {
+			query += " --dry-run"
+		}
+		orch, err := initOrchestrator(*dataDir)
+		if err != nil {
+			log.Fatalf("Init failed: %v", err)
+		}
+		defer orch.dbMgr.Close()
+		runOneShot(orch, query)
 
 	case "find":
 		findCmd := flag.NewFlagSet("find", flag.ExitOnError)
@@ -811,6 +1264,9 @@ func main() {
 			os.Exit(1)
 		}
 
+	case "guide":
+		printGuide()
+
 	default:
 		printUsage()
 	}
@@ -925,11 +1381,33 @@ func printPeerStatus(st *bridge.PeerStatus) {
 	fmt.Println("==================================================================")
 }
 
+func printGuide() {
+	guidePaths := []string{
+		"HOW_TO_USE_PIHUX.md",
+		filepath.Join(os.Getenv("USERPROFILE"), "projects", "pihux", "HOW_TO_USE_PIHUX.md"),
+		filepath.Join(os.Getenv("HOME"), "projects", "pihux", "HOW_TO_USE_PIHUX.md"),
+		filepath.Join(os.Getenv("HOME"), ".pihux", "HOW_TO_USE_PIHUX.md"),
+	}
+	for _, p := range guidePaths {
+		if p == "" {
+			continue
+		}
+		if data, err := os.ReadFile(p); err == nil {
+			fmt.Println(string(data))
+			return
+		}
+	}
+	fmt.Println("Guide file HOW_TO_USE_PIHUX.md not found. Run 'pihux doctor' to check installation.")
+}
+
 func printUsage() {
 	fmt.Print(Banner)
 	fmt.Println("Usage:")
 	fmt.Println("  pihux chat                          Start interactive REPL terminal")
 	fmt.Println("  pihux run \"<query>\"                 Execute single autonomous task")
+	fmt.Println("  pihux ask \"<query>\"                 Headless natural language query alias")
+	fmt.Println("  pihux call <target> [--dry-run]     Directly dial contact or phone number via Mobile Bridge")
+	fmt.Println("  pihux guide                         Print comprehensive user manual & cheat sheet")
 	fmt.Println("  pihux find \"<query>\"                2-Tier sub-ms file search (< 5ms BM25 + Gemini expansion)")
 	fmt.Println("  pihux index <dir1> [dir2..]         Incrementally index local directories with SQLite FTS5")
 	fmt.Println("  pihux slice <file> <start> <end>    Stream line-bounded window without loading whole file")

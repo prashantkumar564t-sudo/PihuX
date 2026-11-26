@@ -1,0 +1,115 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestHTTPDashboardAndAPIs(t *testing.T) {
+	tmpDir := t.TempDir()
+	mockBridge := t.TempDir()
+
+	// Create mock fast_dial.py and fast_wa.py so POST /api/sop dry_run=true never touches a phone
+	if err := os.WriteFile(filepath.Join(mockBridge, "fast_dial.py"), []byte("import sys\nprint('MOCK_DIAL:' + '|'.join(sys.argv[1:]))\n"), 0o600); err != nil {
+		t.Fatalf("write fast_dial mock: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(mockBridge, "fast_wa.py"), []byte("import sys\nprint('MOCK_WA:' + '|'.join(sys.argv[1:]))\n"), 0o600); err != nil {
+		t.Fatalf("write fast_wa mock: %v", err)
+	}
+	t.Setenv("MOBILE_AI_BRIDGE_DIR", mockBridge)
+
+	orch, err := initOrchestrator(tmpDir)
+	if err != nil {
+		t.Fatalf("initOrchestrator failed: %v", err)
+	}
+	defer orch.dbMgr.Close()
+
+	srv := httptest.NewServer(newHTTPHandler(orch, nil))
+	defer srv.Close()
+
+	// 1. GET / -> 200 OK HTML
+	resp, err := http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatalf("GET / failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on GET /, got %d", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
+		t.Fatalf("expected text/html Content-Type, got %s", ct)
+	}
+
+	// 2. GET /api/health -> 200 OK JSON (including watchdog telemetry)
+	wdPath := filepath.Join(tmpDir, "watchdog_status.json")
+	if err := os.WriteFile(wdPath, []byte(`{"adb_connected":true,"adb_target":"10.234.123.210:5555","termux_ssh_reachable":false,"contacts_sha256":"abc123","last_sync_at":"2026-11-26T15:45:00Z","reconnect_count":1}`), 0o600); err != nil {
+		t.Fatalf("write watchdog_status.json: %v", err)
+	}
+	t.Setenv("PIHUX_WATCHDOG_STATUS_FILE", wdPath)
+
+	hResp, err := http.Get(srv.URL + "/api/health")
+	if err != nil {
+		t.Fatalf("GET /api/health failed: %v", err)
+	}
+	defer hResp.Body.Close()
+	if hResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on GET /api/health, got %d", hResp.StatusCode)
+	}
+	var healthBody map[string]any
+	if err := json.NewDecoder(hResp.Body).Decode(&healthBody); err != nil {
+		t.Fatalf("decode /api/health JSON failed: %v", err)
+	}
+	if healthBody["status"] != "healthy" {
+		t.Fatalf("expected status=healthy, got %v", healthBody["status"])
+	}
+	for _, key := range []string{"uptime", "adb", "contacts_db", "sop_logs", "watchdog"} {
+		if _, ok := healthBody[key]; !ok {
+			t.Fatalf("expected key %q in /api/health response", key)
+		}
+	}
+
+	// 3. POST /api/sop with dry_run=true (call)
+	callPayload := []byte(`{"command":"call","target":"mom","dry_run":true}`)
+	sResp, err := http.Post(srv.URL+"/api/sop", "application/json", bytes.NewReader(callPayload))
+	if err != nil {
+		t.Fatalf("POST /api/sop call failed: %v", err)
+	}
+	defer sResp.Body.Close()
+	if sResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on POST /api/sop call, got %d", sResp.StatusCode)
+	}
+	var sopBody map[string]any
+	if err := json.NewDecoder(sResp.Body).Decode(&sopBody); err != nil {
+		t.Fatalf("decode /api/sop JSON failed: %v", err)
+	}
+	if sopBody["handled"] != true || sopBody["zero_tokens"] != true {
+		t.Fatalf("expected handled=true and zero_tokens=true, got %+v", sopBody)
+	}
+	if summary, _ := sopBody["summary"].(string); !strings.Contains(summary, "MOCK_DIAL:mom|--dry-run") {
+		t.Fatalf("expected dry-run mock dial output, got %q", summary)
+	}
+
+	// 4. POST /api/sop with dry_run=true (wa)
+	waPayload := []byte(`{"command":"wa","target":"mom","message":"Good Morning","dry_run":true}`)
+	wResp, err := http.Post(srv.URL+"/api/sop", "application/json", bytes.NewReader(waPayload))
+	if err != nil {
+		t.Fatalf("POST /api/sop wa failed: %v", err)
+	}
+	defer wResp.Body.Close()
+	if wResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK on POST /api/sop wa, got %d", wResp.StatusCode)
+	}
+	var waBody map[string]any
+	if err := json.NewDecoder(wResp.Body).Decode(&waBody); err != nil {
+		t.Fatalf("decode /api/sop wa JSON failed: %v", err)
+	}
+	if summary, _ := waBody["summary"].(string); !strings.Contains(summary, "MOCK_WA:mom|--text|Good Morning|--dry-run") {
+		t.Fatalf("expected dry-run mock wa output, got %q", summary)
+	}
+}

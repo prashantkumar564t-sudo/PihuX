@@ -1,0 +1,13 @@
+[project]
+name = "pihux"
+version = "1.1.0"
+description = "PihuX Hybrid Autonomous Agent & System Watchdog"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+pihux-worker = "worker.worker:main"
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

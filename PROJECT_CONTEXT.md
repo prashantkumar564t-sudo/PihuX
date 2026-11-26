@@ -158,3 +158,43 @@ bash build.sh all
 Target binaries are placed in `dist/`:
 - `dist/pihux.exe` (Windows x64)
 - `dist/pihux-termux-arm64` (Android Termux aarch64)
+
+---
+
+## 5. Embedded Single-File Web UI (`cmd/pihux/web/index.html`)
+
+- Served directly at `GET http://localhost:8765/` via Go 1.22+ `go:embed`.
+- Responsive dark glassmorphism interface featuring:
+  - Real-time connection and latency ping (`/health` monitoring every 5s).
+  - Autonomous task & query execution prompt with history.
+  - Zero-Token SOP quick-action shortcuts (`check battery`, `system health`, `call Mom --dry-run`, `pihux-guide`, `find file main.go`, `tokens`).
+  - Mobile AI Bridge quick WhatsApp message dispatcher with safety dry-run toggle.
+  - Live response & execution telemetry log viewer (route, latency ms, prompt/output tokens).
+
+---
+
+## 6. Instant Contact Watchdog & Auto-Sync Engine (`scripts/contact_watchdog.py`)
+
+- **Sub-Millisecond Hash Detection**: Evaluates phone contacts every 3 seconds via SHA-256 hash comparison across unique contacts, achieving near-zero idle CPU and battery impact.
+- **Local SQLite Caching**: Automatically upserts new or modified contacts into Termux's `/data/data/com.termux/files/home/server/data/contacts_master.db`.
+- **Dynamic Peer Discovery & ADB Reverse Forwarding**:
+  - Automatically probes `http://127.0.0.1:8766/health`, `http://10.234.123.190:8765/health`, and `http://127.0.0.1:8765/health`.
+  - Immune to dynamic Wi-Fi DHCP renumbering via ADB reverse port forwarding (`adb reverse tcp:8766 tcp:8765`).
+- **Desktop RPC Endpoint (`POST /rpc` -> `sync_contacts`)**:
+  - Atomically upserts contact batches into `D:/00_WORKSPACE/04_SECRETS_VAULT/contacts_master.db`.
+  - Preserves custom VIP primary flags (`is_primary=1`) and custom aliases.
+  - Logs execution receipts in `outbound.db`.
+
+---
+
+## 7. Token-Efficient Autonomous Supervisor (`scripts/pihux_supervisor.py`)
+
+- **Manifest Integration**: Reads structured goals and operational health targets from `D:\00_WORKSPACE\GOALS.md` (`[ACTIVE_GOALS]` and `[SYSTEM_WATCHLIST]`).
+- **3-Tier Token Funnel Architecture**:
+  1. **Tier 1 (Deterministic Check - 0 Tokens)**: Inspects goal target paths and scans logs for error signatures (`Traceback`, `Exception:`, `FATAL`) in sub-10ms.
+  2. **Tier 2 (Context Compression - 0 Cloud Tokens)**: Leverages local Ollama (`smollm2:360m`) to distill multi-line stack traces or unstructured goal notes into a 3-line structured JSON (root cause, failing component, proposed fix).
+  3. **Tier 3 (High-ROI Escalation to `agy.exe`)**: Only when a new goal needs scaffolding or a verified code error occurs, constructs a compact (~150-180 token) prompt and invokes `agy.exe` non-interactively with strict self-verification contracts (`ruff`, `pytest`, `CHANGELOG.md`).
+- **Safeguards**: Max-2-retry cooldown ledger (`supervisor_state.json`) and transactional receipt logging to `outbound.db`.
+- **Launcher**: `start_pihux_ops.bat` boots the ADB reverse tunnel, verifies `pihux serve`, and starts the supervisor loop.
+
+

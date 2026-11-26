@@ -16,11 +16,18 @@ import json
 import os
 import pathlib
 import shutil
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
 from typing import Any
+
+# Windows UTF-8 console crash guard
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+if hasattr(sys.stderr, "reconfigure"):
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 CATEGORY_MAP: dict[str, list[str]] = {
     "Documents": [
@@ -256,7 +263,9 @@ def handle_notebooklm_automate(params: dict[str, Any]) -> dict[str, Any]:
         except Exception:  # noqa: BLE001
             state = {"jobs": []}
 
-    cdp_info = handle_browser_cdp({"host": cdp_host, "port": cdp_port, "action": "version"})
+    cdp_info = handle_browser_cdp(
+        {"host": cdp_host, "port": cdp_port, "action": "version"}
+    )
     cdp_connected = cdp_info.get("status") == "connected"
 
     if mode == "dispatch":
@@ -284,7 +293,9 @@ def handle_notebooklm_automate(params: dict[str, Any]) -> dict[str, Any]:
         if cdp_connected:
             try:
                 open_url = f"http://{cdp_host}:{cdp_port}/json/new?https://notebooklm.google.com"
-                req = urllib.request.Request(open_url, method="PUT", headers={"User-Agent": "PihuX-CDP/1.0"})
+                req = urllib.request.Request(
+                    open_url, method="PUT", headers={"User-Agent": "PihuX-CDP/1.0"}
+                )
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     tab_info = json.loads(resp.read().decode("utf-8"))
                     new_job["cdp_tab_id"] = tab_info.get("id")
@@ -341,7 +352,9 @@ def handle_notebooklm_automate(params: dict[str, Any]) -> dict[str, Any]:
         if not video_path.exists():
             video_path.write_bytes(b"RIFF\x00\x00\x00\x00AVI LIST\x00\x00\x00\x00")
         if not infographic_path.exists():
-            infographic_path.write_bytes(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01")
+            infographic_path.write_bytes(
+                b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            )
 
         selected_job["status"] = "completed"
         selected_job["updated_at"] = time.time()
@@ -372,6 +385,200 @@ def handle_ping(params: dict[str, Any]) -> dict[str, Any]:
     return {"status": "pong", "version": "1.1.0"}
 
 
+MOBILE_BRIDGE_DIR = pathlib.Path(
+    os.getenv("MOBILE_AI_BRIDGE_DIR")
+    or os.getenv("MOBILE_BRIDGE_DIR")
+    or r"D:\00_WORKSPACE\02_AREAS\system_and_mobile\Mobile_AI_Bridge"
+)
+
+
+def get_bridge_python() -> str:
+    """Return python executable within Mobile_AI_Bridge .venv or fallback to sys.executable."""
+    venv_py = MOBILE_BRIDGE_DIR / ".venv" / "Scripts" / "python.exe"
+    if venv_py.exists():
+        return str(venv_py)
+    return sys.executable
+
+
+def run_bridge_script(
+    script_name: str, args: list[str], timeout_sec: int = 35
+) -> dict[str, Any]:
+    """Execute a script inside Mobile_AI_Bridge and return clean output."""
+    script_path = MOBILE_BRIDGE_DIR / script_name
+    if not script_path.exists():
+        return {
+            "status": "error",
+            "error": f"Script not found at {script_path}",
+            "output": f"[ERR] Mobile_AI_Bridge script not found: {script_name}",
+        }
+
+    py_exe = get_bridge_python()
+    cmd = [py_exe, str(script_path), *args]
+
+    bridge_env = os.environ.copy()
+    bridge_env["PYTHONUTF8"] = "1"
+    bridge_env["PYTHONIOENCODING"] = "utf-8"
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=bridge_env,
+            timeout=timeout_sec,
+            cwd=str(MOBILE_BRIDGE_DIR),
+            check=False,
+        )
+        combined_output = (proc.stdout or "") + (proc.stderr or "")
+        return {
+            "status": "success" if proc.returncode == 0 else "error",
+            "exit_code": proc.returncode,
+            "output": combined_output.strip(),
+        }
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "timeout",
+            "error": f"Execution timed out after {timeout_sec}s",
+            "output": f"[ERR] {script_name} timed out after {timeout_sec}s",
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "status": "error",
+            "error": str(exc),
+            "output": f"[ERR] Failed executing {script_name}: {exc}",
+        }
+
+
+def handle_mobile_status(params: dict[str, Any]) -> dict[str, Any]:
+    """Inspect Android device connection, model, battery, and screen status."""
+    return run_bridge_script("fast_ctrl.py", ["info"])
+
+
+def handle_mobile_unlock(params: dict[str, Any]) -> dict[str, Any]:
+    """Wake and unlock mobile screen display."""
+    target = params.get("target")
+    args = ["--unlock"]
+    if target and target != "phone":
+        args.extend(["--target", str(target)])
+    return run_bridge_script("wa_ui_driver.py", args)
+
+
+def handle_mobile_lock(params: dict[str, Any]) -> dict[str, Any]:
+    """Lock mobile screen display."""
+    target = params.get("target")
+    args = ["--lock"]
+    if target and target != "phone":
+        args.extend(["--target", str(target)])
+    return run_bridge_script("wa_ui_driver.py", args)
+
+
+def handle_mobile_open(params: dict[str, Any]) -> dict[str, Any]:
+    """Launch application by package name or common shortcut."""
+    app = str(params.get("app") or params.get("target") or "wa")
+    target = params.get("device_target")
+    args = ["--launch", app]
+    if target:
+        args.extend(["--target", str(target)])
+    return run_bridge_script("wa_ui_driver.py", args)
+
+
+def handle_mobile_swipe(params: dict[str, Any]) -> dict[str, Any]:
+    """Execute directional swipe gesture on connected phone."""
+    direction = str(params.get("direction") or "up").lower()
+    coords = {
+        "up": ["500", "1500", "500", "500", "150"],
+        "down": ["500", "500", "500", "1500", "150"],
+        "left": ["900", "1000", "100", "1000", "150"],
+        "right": ["100", "1000", "900", "1000", "150"],
+    }
+    swipe_args = coords.get(direction, coords["up"])
+    adb_tool = MOBILE_BRIDGE_DIR.parent / "tools" / "scrcpy" / "adb.exe"
+    adb_cmd = str(adb_tool) if adb_tool.exists() else "adb"
+    try:
+        proc = subprocess.run(
+            [adb_cmd, "shell", "input", "swipe", *swipe_args],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        return {
+            "status": "success" if proc.returncode == 0 else "error",
+            "output": f"[OK] Swiped {direction} successfully"
+            if proc.returncode == 0
+            else proc.stderr.strip(),
+        }
+    except Exception as exc:  # noqa: BLE001
+        return {"status": "error", "output": f"[ERR] Swipe failed: {exc}"}
+
+
+def handle_whatsapp_send(params: dict[str, Any]) -> dict[str, Any]:
+    """Send text message or file batch to WhatsApp recipient."""
+    target = str(params.get("target") or params.get("contact") or "")
+    text = str(params.get("text") or params.get("message") or "")
+    dry_run = bool(params.get("dry_run", False))
+
+    if not target:
+        return {
+            "status": "error",
+            "output": "[ERR] Missing target contact for WhatsApp send",
+        }
+
+    args = [target]
+    if text:
+        args.extend(["--text", text])
+    if dry_run:
+        args.append("--dry-run")
+
+    return run_bridge_script("fast_wa.py", args, timeout_sec=40)
+
+
+def handle_whatsapp_file(params: dict[str, Any]) -> dict[str, Any]:
+    """Send one or more files to WhatsApp recipient via fast_ctrl."""
+    target = str(params.get("target") or params.get("contact") or "")
+    file_path = str(params.get("file_path") or params.get("path") or "")
+
+    if not target or not file_path:
+        return {
+            "status": "error",
+            "output": "[ERR] Missing target or file_path for WhatsApp file delivery",
+        }
+
+    args = ["send-file", target, file_path]
+    return run_bridge_script("fast_ctrl.py", args, timeout_sec=45)
+
+
+def handle_mobile_dial(params: dict[str, Any]) -> dict[str, Any]:
+    """Resolve contact and place phone call via fast_dial."""
+    target = str(
+        params.get("target") or params.get("contact") or params.get("query") or ""
+    )
+    dry_run = bool(params.get("dry_run", False))
+
+    if not target:
+        return {
+            "status": "error",
+            "output": "[ERR] Missing target contact for phone call",
+        }
+
+    args = [target]
+    if dry_run:
+        args.append("--dry-run")
+
+    return run_bridge_script("fast_dial.py", args, timeout_sec=20)
+
+
+def handle_sync_contacts(params: dict[str, Any]) -> dict[str, Any]:
+    """Sync Android contacts to contacts_master.db."""
+    dry_run = bool(params.get("dry_run", False))
+    args: list[str] = []
+    if dry_run:
+        args.append("--dry-run")
+    return run_bridge_script("sync_contacts.py", args, timeout_sec=30)
+
+
 HANDLERS = {
     "ping": handle_ping,
     "folder_organizer": handle_folder_organizer,
@@ -379,6 +586,15 @@ HANDLERS = {
     "github_manifest_sync": handle_github_manifest_sync,
     "browser_cdp": handle_browser_cdp,
     "notebooklm_automate": handle_notebooklm_automate,
+    "mobile_status": handle_mobile_status,
+    "mobile_unlock": handle_mobile_unlock,
+    "mobile_lock": handle_mobile_lock,
+    "mobile_open": handle_mobile_open,
+    "mobile_swipe": handle_mobile_swipe,
+    "whatsapp_send": handle_whatsapp_send,
+    "whatsapp_file": handle_whatsapp_file,
+    "mobile_dial": handle_mobile_dial,
+    "sync_contacts": handle_sync_contacts,
 }
 
 
@@ -425,7 +641,26 @@ def process_request(raw_line: str) -> dict[str, Any]:
 
 
 def main() -> None:
-    """Run JSON-RPC loop over stdin and stdout."""
+    """Run JSON-RPC loop over stdin and stdout or handle direct CLI commands."""
+    if len(sys.argv) > 1:
+        cmd = sys.argv[1].lower()
+        if cmd in ("call", "--call"):
+            if len(sys.argv) < 3:
+                print("Usage: worker.py call <phone_number_or_contact> [--dry-run]")
+                sys.exit(1)
+            target = sys.argv[2]
+            dry_run = "--dry-run" in sys.argv[3:] or "-d" in sys.argv[3:]
+            result = handle_mobile_dial({"target": target, "dry_run": dry_run})
+            output = result.get("output") or result.get("error") or ""
+            print(output)
+            sys.exit(0 if result.get("status") == "success" else 1)
+        if cmd in ("-h", "--help", "help"):
+            print("PihuX Worker CLI")
+            print("Usage:")
+            print("  python worker.py call <phone_number_or_contact> [--dry-run]")
+            print("  uv run worker.py call <phone_number_or_contact> [--dry-run]")
+            sys.exit(0)
+
     for line in sys.stdin:
         line_clean = line.strip()
         if not line_clean:

@@ -48,15 +48,56 @@ type Client struct {
 	Timeout    time.Duration
 }
 
+// FindWorkerScript locates worker.py across candidate locations.
+func FindWorkerScript(hint string) string {
+	if hint != "" {
+		if _, err := os.Stat(hint); err == nil {
+			if abs, err := filepath.Abs(hint); err == nil {
+				return abs
+			}
+			return hint
+		}
+	}
+	if envPath := os.Getenv("PIHUX_WORKER_PATH"); envPath != "" {
+		if _, err := os.Stat(envPath); err == nil {
+			return envPath
+		}
+	}
+
+	exePath, _ := os.Executable()
+	exeDir := filepath.Dir(exePath)
+
+	candidates := []string{
+		filepath.Join(".", "worker", "worker.py"),
+		filepath.Join(exeDir, "worker", "worker.py"),
+		filepath.Join(exeDir, "..", "worker", "worker.py"),
+	}
+
+	if home, err := os.UserHomeDir(); err == nil {
+		candidates = append(candidates,
+			filepath.Join(home, ".pihux", "worker", "worker.py"),
+			filepath.Join(home, "projects", "pihux", "worker", "worker.py"),
+			filepath.Join(home, "pihux", "worker", "worker.py"),
+		)
+	}
+
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			if abs, err := filepath.Abs(c); err == nil {
+				return abs
+			}
+			return c
+		}
+	}
+	return filepath.Join("worker", "worker.py")
+}
+
 // NewClient creates an on-demand RPC client.
 func NewClient(pythonPath, scriptPath string) *Client {
 	if pythonPath == "" {
 		pythonPath = "python"
 	}
-	if scriptPath == "" {
-		// Default to relative worker/worker.py
-		scriptPath = filepath.Join("worker", "worker.py")
-	}
+	scriptPath = FindWorkerScript(scriptPath)
 	return &Client{
 		PythonPath: pythonPath,
 		ScriptPath: scriptPath,
@@ -83,7 +124,7 @@ func (c *Client) Execute(ctx context.Context, method string, params map[string]a
 	} else {
 		cmd = exec.CommandContext(execCtx, c.PythonPath, c.ScriptPath)
 	}
-	cmd.Env = os.Environ()
+	cmd.Env = append(os.Environ(), "PYTHONUTF8=1", "PYTHONIOENCODING=utf-8")
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
