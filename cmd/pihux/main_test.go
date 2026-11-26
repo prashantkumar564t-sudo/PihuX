@@ -74,9 +74,23 @@ func TestHTTPDashboardAndAPIs(t *testing.T) {
 		}
 	}
 
-	// 3. POST /api/sop with dry_run=true (call)
+	// 3. POST /api/sop without token -> 401 Unauthorized
+	t.Setenv("PIHUX_API_TOKEN", "test-secret-token-123")
 	callPayload := []byte(`{"command":"call","target":"mom","dry_run":true}`)
-	sResp, err := http.Post(srv.URL+"/api/sop", "application/json", bytes.NewReader(callPayload))
+	unauthResp, err := http.Post(srv.URL+"/api/sop", "application/json", bytes.NewReader(callPayload))
+	if err != nil {
+		t.Fatalf("POST /api/sop unauth failed: %v", err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized without token, got %d", unauthResp.StatusCode)
+	}
+
+	// 4. POST /api/sop with valid Bearer token -> 200 OK (call)
+	reqCall, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/sop", bytes.NewReader(callPayload))
+	reqCall.Header.Set("Content-Type", "application/json")
+	reqCall.Header.Set("Authorization", "Bearer test-secret-token-123")
+	sResp, err := http.DefaultClient.Do(reqCall)
 	if err != nil {
 		t.Fatalf("POST /api/sop call failed: %v", err)
 	}
@@ -95,9 +109,25 @@ func TestHTTPDashboardAndAPIs(t *testing.T) {
 		t.Fatalf("expected dry-run mock dial output, got %q", summary)
 	}
 
-	// 4. POST /api/sop with dry_run=true (wa)
+	// 5. Rapid duplicate POST /api/sop -> 429 Too Many Requests
+	reqDup, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/sop", bytes.NewReader(callPayload))
+	reqDup.Header.Set("Content-Type", "application/json")
+	reqDup.Header.Set("Authorization", "Bearer test-secret-token-123")
+	dupResp, err := http.DefaultClient.Do(reqDup)
+	if err != nil {
+		t.Fatalf("POST /api/sop dup failed: %v", err)
+	}
+	dupResp.Body.Close()
+	if dupResp.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 Too Many Requests on rapid duplicate, got %d", dupResp.StatusCode)
+	}
+
+	// 6. POST /api/sop with dry_run=true (wa) -> 200 OK
 	waPayload := []byte(`{"command":"wa","target":"mom","message":"Good Morning","dry_run":true}`)
-	wResp, err := http.Post(srv.URL+"/api/sop", "application/json", bytes.NewReader(waPayload))
+	reqWa, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/sop", bytes.NewReader(waPayload))
+	reqWa.Header.Set("Content-Type", "application/json")
+	reqWa.Header.Set("Authorization", "Bearer test-secret-token-123")
+	wResp, err := http.DefaultClient.Do(reqWa)
 	if err != nil {
 		t.Fatalf("POST /api/sop wa failed: %v", err)
 	}

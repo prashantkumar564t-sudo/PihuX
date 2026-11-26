@@ -48,8 +48,10 @@
   - `contacts_db`: `contacts_master.db` path, existence, and contact count
   - `watchdog`: parsed `watchdog_status.json` telemetry block (when `watchdog_status.json` exists)
   - `sop_logs`: last 20 SOP audit logs (`tool_receipts` / in-memory SOP ring buffer)
-- **`POST /api/sop`**: Safe JSON bridge to execute zero-token SOP commands (`call`, `wa`, `sendfile`):
-  - Request JSON: `{"command": "call" | "wa" | "sendfile", "target": "...", "message": "...", "filepath": "...", "dry_run": true|false}` (or `{"query": "...", "dry_run": true|false}`).
+- **`POST /api/sop`**: Safe JSON bridge to execute zero-token SOP commands (`call`, `wa`, `sendfile`, `open`):
+  - **Authentication:** Requires `Authorization: Bearer <PIHUX_API_TOKEN>` (validated via `subtle.ConstantTimeCompare`, returning `401 Unauthorized` if missing/invalid). Token is loaded from `PIHUX_API_TOKEN` env var or `D:\00_WORKSPACE\04_SECRETS_VAULT\.pihux_token` (auto-generated as 32-byte hex if missing). `GET /` and `GET /api/health` remain locally readable without auth.
+  - **Duplicate-Send Guard:** Identical `(command, target, message)` payloads within a 5-second cooldown window are rejected with `429 Too Many Requests`.
+  - Request JSON: `{"command": "call" | "wa" | "sendfile" | "open", "target": "...", "message": "...", "filepath": "...", "dry_run": true|false}` (or `{"query": "...", "dry_run": true|false}`).
   - Enforces `dry_run: true` by appending `--dry-run` before invoking `sopGate.MatchAndExecute`.
   - Response JSON: `{"handled": true, "zero_tokens": true, "sop_name": "...", "duration_ms": ..., "summary": "...", "data": {...}}`.
 
@@ -66,7 +68,8 @@
     "reconnect_count": 0
   }
   ```
-- **Self-Healing & SHA-256 Sync Rule:**
+- **Self-Healing, ARP Discovery & SHA-256 Sync Rule:**
   1. Verify Wireless ADB connection for `.last_ip` target; auto-run `adb connect <target>` on drop and increment `reconnect_count`.
-  2. Probe TCP port `8022` (Termux `sshd`) on the phone IP (`socket.create_connection((ip, 8022), timeout=1.5)`) to set `termux_ssh_reachable`.
-  3. Compute SHA-256 of `D:\00_WORKSPACE\04_SECRETS_VAULT\contacts_master.db`; push to Termux only when the hash changes from the previous persisted hash.
+  2. **ARP Subnet Auto-Discovery:** If `.last_ip:5555` fails to connect, parse `arp -a` dynamic entries on the active local subnet, probe TCP port `5555`, connect to the responding IP, and update `Mobile_AI_Bridge\config\.last_ip`.
+  3. Probe TCP port `8022` (Termux `sshd`) on the phone IP (`socket.create_connection((ip, 8022), timeout=1.5)`) to set `termux_ssh_reachable`.
+  4. Compute SHA-256 of `D:\00_WORKSPACE\04_SECRETS_VAULT\contacts_master.db`; push to Termux only when the hash changes from the previous persisted hash.

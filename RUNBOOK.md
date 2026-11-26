@@ -70,8 +70,9 @@ Get-Content C:\Users\ASUS\projects\pihux\logs\watchdog_status.json
   # Test /api/health
   Invoke-RestMethod http://127.0.0.1:8765/api/health
 
-  # Test /api/sop (dry-run)
-  Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8765/api/sop -ContentType "application/json" -Body '{"command":"call","target":"sudhakar bhaiya jetking","dry_run":true}'
+  # Test /api/sop (requires Bearer token from PIHUX_API_TOKEN or .pihux_token; 5s duplicate cooldown)
+  $tok = Get-PihuxToken
+  Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8765/api/sop -Headers @{ Authorization = "Bearer $tok" } -ContentType "application/json" -Body '{"command":"call","target":"sudhakar bhaiya jetking","dry_run":true}'
   ```
 - **Mobile_AI_Bridge Logs:** `D:\00_WORKSPACE\02_AREAS\system_and_mobile\Mobile_AI_Bridge\logs`
 - **Contacts Master DB:** `D:\00_WORKSPACE\04_SECRETS_VAULT\contacts_master.db`

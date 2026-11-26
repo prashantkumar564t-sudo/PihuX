@@ -1,5 +1,20 @@
 # PihuX — Progress Log
 
+## 2026-11-26 16:30 IST — Phase 1 Upgrades (U2: API Bearer Auth + 5s Dedup Guard, U3: ARP Auto-IP Discovery)
+### Completed
+- **Zero-Code-First Spec Update:** Documented `Authorization: Bearer <PIHUX_API_TOKEN>`, 5-second duplicate payload cooldown (`429`), and ARP subnet auto-discovery in [SPEC.md](file:///C:/Users/ASUS/projects/pihux/SPEC.md).
+- **U2 (`cmd/pihux/main.go` + `$PROFILE`):**
+  - Added `getOrCreateAPIToken()` (reads `PIHUX_API_TOKEN` env var or `D:\00_WORKSPACE\04_SECRETS_VAULT\.pihux_token`, auto-generating a 32-byte hex token if missing).
+  - Enforced `subtle.ConstantTimeCompare` Bearer auth on `POST /api/sop` (`401` when missing/invalid) while keeping `GET /` and `GET /api/health` locally readable.
+  - Added 5-second `(command, target, message, query)` duplicate-send guard (`429 Too Many Requests`).
+  - Added `Get-PihuxToken` helper to `$PROFILE`.
+- **U3 (`scripts/contact_watchdog.py`):**
+  - Added `discover_adb_via_arp(5555)` parsing `arp -a` dynamic entries on the active local `/24` subnet, probing port `5555`, connecting, and updating `Mobile_AI_Bridge\config\.last_ip`.
+- **Verification:**
+  - `python -m pytest tests/test_contact_watchdog.py -v`: **2 passed in 0.12s** (including `test_arp_auto_ip_discovery_updates_last_ip`).
+  - `go test -v ./cmd/pihux/...` & `go test ./...`: all packages passed (`TestHTTPDashboardAndAPIs` `1.24s` verifying `401`, `200`, `429`).
+  - `go build -o dist\pihux.exe ./cmd/pihux`: succeeded (`exit code 0`).
+
 ## 2026-11-26 16:21 IST — `/open` Zero-Token SOP & `px-open` Global Command
 ### Completed
 - Updated [SPEC.md](file:///C:/Users/ASUS/projects/pihux/SPEC.md) with `/open <app> [--dry-run]` SOP grammar, CLI subcommand, and `POST /api/sop` support.

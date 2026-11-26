@@ -25,7 +25,7 @@ def test_watchdog_once_writes_status_and_skips_unchanged_hash(tmp_path, monkeypa
     with (
         patch.object(cw, "resolve_adb_bin", return_value="adb.exe"),
         patch.object(cw, "resolve_adb_target", return_value="10.234.123.210:5555"),
-        patch.object(cw, "ensure_adb_connected", return_value=(True, True)),
+        patch.object(cw, "ensure_adb_connected", return_value=(True, True, "10.234.123.210:5555")),
         patch.object(cw, "probe_termux_ssh", return_value=True),
         patch.object(cw, "fetch_contacts", return_value=[]),
         patch.object(cw, "push_db_to_termux", side_effect=fake_push),
@@ -46,7 +46,7 @@ def test_watchdog_once_writes_status_and_skips_unchanged_hash(tmp_path, monkeypa
     with (
         patch.object(cw, "resolve_adb_bin", return_value="adb.exe"),
         patch.object(cw, "resolve_adb_target", return_value="10.234.123.210:5555"),
-        patch.object(cw, "ensure_adb_connected", return_value=(True, False)),
+        patch.object(cw, "ensure_adb_connected", return_value=(True, False, "10.234.123.210:5555")),
         patch.object(cw, "probe_termux_ssh", return_value=False),
         patch.object(cw, "fetch_contacts", return_value=[]),
         patch.object(cw, "push_db_to_termux", side_effect=fake_push),
@@ -57,3 +57,48 @@ def test_watchdog_once_writes_status_and_skips_unchanged_hash(tmp_path, monkeypa
     data2 = json.loads(status_file.read_text(encoding="utf-8"))
     assert data2["termux_ssh_reachable"] is False
     assert data2["reconnect_count"] == 1
+
+
+def test_arp_auto_ip_discovery_updates_last_ip(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    bridge_dir = tmp_path / "Mobile_AI_Bridge"
+    last_ip_file = bridge_dir / "config" / ".last_ip"
+    last_ip_file.parent.mkdir(parents=True, exist_ok=True)
+    last_ip_file.write_text("10.234.123.210", encoding="utf-8")
+    monkeypatch.setenv("MOBILE_AI_BRIDGE_DIR", str(bridge_dir))
+
+    arp_output = (
+        "Interface: 10.234.123.190 --- 0x10\n"
+        "  Internet Address      Physical Address      Type\n"
+        "  10.234.123.215        06-c5-5c-d9-83-1c     dynamic\n"
+    )
+
+    def fake_run(cmd, **kwargs):
+        if cmd[0] == "arp":
+            return SimpleNamespace(returncode=0, stdout=arp_output, stderr="")
+        if cmd[1] == "devices":
+            return SimpleNamespace(returncode=0, stdout="List of devices attached\n", stderr="")
+        if cmd[1] == "connect":
+            if cmd[2] == "10.234.123.215:5555":
+                return SimpleNamespace(returncode=0, stdout="connected to 10.234.123.215:5555", stderr="")
+            return SimpleNamespace(returncode=1, stdout="cannot connect to 10.234.123.210:5555", stderr="")
+        return SimpleNamespace(returncode=1, stdout="", stderr="")
+
+    class DummySock:
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            return False
+
+    with (
+        patch.object(cw.subprocess, "run", side_effect=fake_run),
+        patch.object(cw, "get_active_subnet_prefix", return_value="10.234.123."),
+        patch.object(cw.socket, "create_connection", return_value=DummySock()),
+    ):
+        connected, reconnected, active = cw.ensure_adb_connected("adb.exe", "10.234.123.210:5555")
+
+    assert connected is True
+    assert reconnected is True
+    assert active == "10.234.123.215:5555"
+    assert last_ip_file.read_text(encoding="utf-8").strip() == "10.234.123.215"

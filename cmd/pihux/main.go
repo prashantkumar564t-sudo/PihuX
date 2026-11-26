@@ -3,9 +3,11 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"crypto/subtle"
 	"database/sql"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -519,9 +521,50 @@ type sopAuditEntry struct {
 }
 
 var (
-	sopAuditMu   sync.Mutex
-	sopAuditLogs []sopAuditEntry
+	sopAuditMu     sync.Mutex
+	sopAuditLogs   []sopAuditEntry
+	sopDedupMu     sync.Mutex
+	sopRecentCalls = make(map[string]time.Time)
 )
+
+func getOrCreateAPIToken() string {
+	if envTok := strings.TrimSpace(os.Getenv("PIHUX_API_TOKEN")); envTok != "" {
+		return envTok
+	}
+	tokenFile := strings.TrimSpace(os.Getenv("PIHUX_TOKEN_FILE"))
+	if tokenFile == "" {
+		tokenFile = `D:\00_WORKSPACE\04_SECRETS_VAULT\.pihux_token`
+	}
+	if data, err := os.ReadFile(tokenFile); err == nil {
+		if tok := strings.TrimSpace(string(data)); tok != "" {
+			return tok
+		}
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "pihux-fallback-token"
+	}
+	tok := hex.EncodeToString(buf)
+	_ = os.MkdirAll(filepath.Dir(tokenFile), 0o700)
+	_ = os.WriteFile(tokenFile, []byte(tok+"\n"), 0o600)
+	return tok
+}
+
+func checkAndRecordSOPDedup(key string, cooldown time.Duration) bool {
+	sopDedupMu.Lock()
+	defer sopDedupMu.Unlock()
+	now := time.Now()
+	for k, ts := range sopRecentCalls {
+		if now.Sub(ts) > 2*cooldown {
+			delete(sopRecentCalls, k)
+		}
+	}
+	if last, exists := sopRecentCalls[key]; exists && now.Sub(last) < cooldown {
+		return false
+	}
+	sopRecentCalls[key] = now
+	return true
+}
 
 func recordSOPAudit(entry sopAuditEntry) {
 	sopAuditMu.Lock()
@@ -688,6 +731,18 @@ func newHTTPHandler(o *Orchestrator, peerMgr *bridge.PeerManager) http.Handler {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
 		}
+		expectedTok := getOrCreateAPIToken()
+		authHdr := r.Header.Get("Authorization")
+		providedTok := ""
+		if strings.HasPrefix(authHdr, "Bearer ") {
+			providedTok = strings.TrimPrefix(authHdr, "Bearer ")
+		}
+		if subtle.ConstantTimeCompare([]byte(providedTok), []byte(expectedTok)) != 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUnauthorized)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "unauthorized: valid Bearer token required"})
+			return
+		}
 		var req struct {
 			Command  string `json:"command"`
 			Target   string `json:"target"`
@@ -700,6 +755,13 @@ func newHTTPHandler(o *Orchestrator, peerMgr *bridge.PeerManager) http.Handler {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid JSON payload"})
+			return
+		}
+		dedupKey := fmt.Sprintf("%s|%s|%s|%s", strings.ToLower(strings.TrimSpace(req.Command)), strings.ToLower(strings.TrimSpace(req.Target)), strings.TrimSpace(req.Message), strings.TrimSpace(req.Query))
+		if !checkAndRecordSOPDedup(dedupKey, 5*time.Second) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": "duplicate SOP dispatch blocked within 5s cooldown"})
 			return
 		}
 		q := strings.TrimSpace(req.Query)

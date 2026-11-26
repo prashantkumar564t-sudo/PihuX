@@ -316,10 +316,76 @@ def resolve_adb_target() -> str:
     return target_sock
 
 
-def ensure_adb_connected(adb_bin: str | None, target: str) -> tuple[bool, bool]:
-    """Verify ADB device is online; auto-reconnect on drop. Returns (connected, reconnected)."""
+def save_last_ip(ip_only: str) -> None:
+    """Persist discovered phone IP into Mobile_AI_Bridge config/.last_ip."""
+    bridge_dir = Path(
+        os.getenv(
+            "MOBILE_AI_BRIDGE_DIR",
+            r"D:\00_WORKSPACE\02_AREAS\system_and_mobile\Mobile_AI_Bridge",
+        )
+    )
+    last_ip_file = bridge_dir / "config" / ".last_ip"
+    try:
+        last_ip_file.parent.mkdir(parents=True, exist_ok=True)
+        last_ip_file.write_text(ip_only.strip(), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def get_active_subnet_prefix() -> str:
+    """Return local /24 subnet prefix (e.g. '10.234.123.') or empty string."""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            local_ip = s.getsockname()[0]
+            parts = local_ip.split(".")
+            if len(parts) == 4:
+                return ".".join(parts[:3]) + "."
+    except OSError:
+        pass
+    return ""
+
+
+def discover_adb_via_arp(port: int = 5555) -> str | None:
+    """Parse arp -a dynamic entries on active local subnet and probe ADB port 5555."""
+    try:
+        arp_res = subprocess.run(
+            ["arp", "-a"],
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            timeout=5,
+        )
+        arp_out = arp_res.stdout or ""
+    except Exception:  # noqa: BLE001
+        return None
+
+    subnet_prefix = get_active_subnet_prefix()
+    candidates = re.findall(
+        r"(\d+\.\d+\.\d+\.\d+)\s+[0-9a-fA-F:-]+\s+dynamic", arp_out, re.IGNORECASE
+    )
+    ordered = sorted(
+        set(candidates),
+        key=lambda ip: (0 if subnet_prefix and ip.startswith(subnet_prefix) else 1, ip),
+    )
+    for ip in ordered:
+        try:
+            with socket.create_connection((ip, port), timeout=0.6):
+                return f"{ip}:{port}"
+        except OSError:
+            continue
+    return None
+
+
+def ensure_adb_connected(adb_bin: str | None, target: str) -> tuple[bool, bool, str]:
+    """Verify ADB device is online; auto-reconnect or ARP-discover on drop.
+
+    Returns (connected, reconnected, active_target).
+    """
     if not adb_bin:
-        return False, False
+        return False, False, target
     try:
         res = subprocess.run(
             [adb_bin, "devices"],
@@ -333,31 +399,40 @@ def ensure_adb_connected(adb_bin: str | None, target: str) -> tuple[bool, bool]:
         if res.returncode == 0 and re.search(
             rf"{re.escape(target)}\s+device\b", res.stdout
         ):
-            return True, False
+            return True, False, target
     except Exception:  # noqa: BLE001, S110
         pass
 
-    try:
-        conn_res = subprocess.run(
-            [adb_bin, "connect", target],
-            check=False,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="ignore",
-            timeout=5,
-        )
-        out = (conn_res.stdout or "") + (conn_res.stderr or "")
-        low = out.lower()
-        if (
-            conn_res.returncode == 0
-            and "connected to" in low
-            and not any(err in low for err in ("unable", "cannot", "failed"))
-        ):
-            return True, True
-    except Exception:  # noqa: BLE001, S110
-        pass
-    return False, False
+    def _try_connect(sock: str) -> bool:
+        try:
+            conn_res = subprocess.run(
+                [adb_bin, "connect", sock],
+                check=False,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="ignore",
+                timeout=5,
+            )
+            out = (conn_res.stdout or "") + (conn_res.stderr or "")
+            low = out.lower()
+            return (
+                conn_res.returncode == 0
+                and "connected to" in low
+                and not any(err in low for err in ("unable", "cannot", "failed"))
+            )
+        except Exception:  # noqa: BLE001
+            return False
+
+    if _try_connect(target):
+        return True, True, target
+
+    discovered = discover_adb_via_arp(5555)
+    if discovered and _try_connect(discovered):
+        save_last_ip(discovered.split(":")[0])
+        return True, True, discovered
+
+    return False, False, target
 
 
 def probe_termux_ssh(host_ip: str, port: int = 8022, timeout: float = 1.5) -> bool:
@@ -464,7 +539,8 @@ def run_watchdog_loop(interval_sec: float = 3.0, once: bool = False):
         adb_target = resolve_adb_target()
         host_ip = adb_target.split(":")[0]
 
-        adb_connected, did_reconnect = ensure_adb_connected(adb_bin, adb_target)
+        adb_connected, did_reconnect, adb_target = ensure_adb_connected(adb_bin, adb_target)
+        host_ip = adb_target.split(":")[0]
         if did_reconnect:
             reconnect_count += 1
             print(f"[{time.strftime('%X')}] 🔄 Auto-reconnected Wireless ADB to {adb_target}")
