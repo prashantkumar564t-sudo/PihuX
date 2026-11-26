@@ -258,6 +258,31 @@ func (g *Gate) MatchAndExecute(ctx context.Context, query string) (*Result, bool
 		}, true
 	}
 
+	// 12. mobile_open (Deterministic Zero-Token App Launcher)
+	if isOpenAppQuery(q) {
+		app, dryRun := extractOpenAppTarget(query)
+		if app != "" {
+			args := []string{"open", app}
+			if dryRun {
+				args = append(args, "--dry-run")
+			}
+			out, err := execMobileBridge(ctx, "fast_ctrl.py", args...)
+			summary := out
+			if err != nil && summary == "" {
+				summary = fmt.Sprintf("App launch error: %v", err)
+			}
+			return &Result{
+				SOPName:    "mobile_open",
+				Handled:    true,
+				ZeroTokens: true,
+				DurationMs: time.Since(t0).Milliseconds(),
+				Summary:    summary,
+				Data:       map[string]any{"output": out, "app": app, "dry_run": dryRun, "zero_tokens": true},
+				ExecutedAt: time.Now().UTC().Format(time.RFC3339),
+			}, true
+		}
+	}
+
 	return nil, false
 }
 
@@ -333,7 +358,7 @@ func isWhatsAppFileQuery(q string) bool {
 
 func isWhatsAppSendQuery(q string) bool {
 	clean := strings.ToLower(strings.TrimSpace(q))
-	if isWhatsAppFileQuery(clean) {
+	if isWhatsAppFileQuery(clean) || isOpenAppQuery(clean) {
 		return false
 	}
 	if strings.HasPrefix(clean, "whatsapp ") || strings.HasPrefix(clean, "wa ") || strings.HasPrefix(clean, "/wa ") {
@@ -424,6 +449,22 @@ func extractWhatsAppFile(q string) (string, string, bool) {
 		return target, filePath, dryRun
 	}
 	return "", "", dryRun
+}
+
+func isOpenAppQuery(q string) bool {
+	clean := strings.ToLower(strings.TrimSpace(q))
+	return strings.HasPrefix(clean, "open ") || strings.HasPrefix(clean, "/open ")
+}
+
+func extractOpenAppTarget(q string) (string, bool) {
+	dryRun := strings.Contains(strings.ToLower(q), "dry-run") || strings.Contains(strings.ToLower(q), "dry run")
+	reDry := regexp.MustCompile(`(?i)(?:--dry[-_]?run\b|\b(?:send\s+a\s+)?dry[-_ ]run\b)`)
+	clean := strings.TrimSpace(reDry.ReplaceAllString(q, ""))
+	re := regexp.MustCompile(`(?i)^/?open\s+(.+)$`)
+	if m := re.FindStringSubmatch(clean); len(m) == 2 {
+		return strings.TrimSpace(strings.Trim(strings.TrimSpace(m[1]), `"'`)), dryRun
+	}
+	return "", dryRun
 }
 
 func isMatch(query string, keywords []string) bool {

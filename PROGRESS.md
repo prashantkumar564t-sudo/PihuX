@@ -1,5 +1,12 @@
 # PihuX — Progress Log
 
+## 2026-11-26 16:21 IST — `/open` Zero-Token SOP & `px-open` Global Command
+### Completed
+- Updated [SPEC.md](file:///C:/Users/ASUS/projects/pihux/SPEC.md) with `/open <app> [--dry-run]` SOP grammar, CLI subcommand, and `POST /api/sop` support.
+- Added `mobile_open` SOP in [sop.go](file:///C:/Users/ASUS/projects/pihux/internal/sop/sop.go), `pihux open` CLI subcommand & `"open"` route in [main.go](file:///C:/Users/ASUS/projects/pihux/cmd/pihux/main.go), and `TestOpenAppSOP` in [sop_test.go](file:///C:/Users/ASUS/projects/pihux/internal/sop/sop_test.go).
+- Added `--dry-run` to `fast_ctrl.py open` and `px-open` to PowerShell `$PROFILE`.
+- **Verification:** `go test ./...` passed (`internal/sop` `3.393s`, `cmd/pihux` `11.358s`), `dist\pihux.exe` rebuilt, and `px-open setting -DryRun` resolved `pkg | com.android.settings` (`Route: sop | Tokens: 0 | 399ms`).
+
 ## 2026-11-26 15:48 IST — Unified PowerShell `$PROFILE` (`px-*` Commands)
 ### Completed
 - Verified existing `mob-dial`, `mob-connect`, `mob-wa`, `mob-file`, and `mob-status` functions in `C:\Users\ASUS\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1`.

@@ -126,3 +126,32 @@ func TestWhatsAppAndSendFileSOP(t *testing.T) {
 		t.Fatalf("expected File not found error summary, got: %s", res.Summary)
 	}
 }
+
+func TestOpenAppSOP(t *testing.T) {
+	mockBridge := t.TempDir()
+	fastCtrlMock := filepath.Join(mockBridge, "fast_ctrl.py")
+	if err := os.WriteFile(fastCtrlMock, []byte("import sys\nprint('MOCK_OPEN:' + '|'.join(sys.argv[1:]))\n"), 0o600); err != nil {
+		t.Fatalf("write fast_ctrl mock: %v", err)
+	}
+	t.Setenv("MOBILE_AI_BRIDGE_DIR", mockBridge)
+	gate := NewGate(nil)
+	ctx := context.Background()
+
+	// 1. /open setting --dry-run
+	res, handled := gate.MatchAndExecute(ctx, "/open setting --dry-run")
+	if !handled || res == nil || res.SOPName != "mobile_open" || !res.ZeroTokens {
+		t.Fatalf("expected /open to be handled as mobile_open, got handled=%v res=%+v", handled, res)
+	}
+	if !strings.Contains(res.Summary, "MOCK_OPEN:open|setting|--dry-run") {
+		t.Fatalf("unexpected /open dry-run summary: %s", res.Summary)
+	}
+
+	// 2. open whatsapp
+	res, handled = gate.MatchAndExecute(ctx, "open whatsapp")
+	if !handled || res == nil || res.SOPName != "mobile_open" || !res.ZeroTokens {
+		t.Fatalf("expected open whatsapp to be handled as mobile_open, got %+v", res)
+	}
+	if !strings.Contains(res.Summary, "MOCK_OPEN:open|whatsapp") {
+		t.Fatalf("unexpected open whatsapp summary: %s", res.Summary)
+	}
+}

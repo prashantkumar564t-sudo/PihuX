@@ -731,10 +731,18 @@ func newHTTPHandler(o *Orchestrator, peerMgr *bridge.PeerManager) http.Handler {
 					return
 				}
 				q = "sendfile " + target + " " + strings.TrimSpace(req.Filepath)
+			case "open":
+				if target == "" {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_ = json.NewEncoder(w).Encode(map[string]any{"error": "target app is required for open"})
+					return
+				}
+				q = "open " + target
 			default:
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadRequest)
-				_ = json.NewEncoder(w).Encode(map[string]any{"error": "unsupported command; expected call, wa, or sendfile"})
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "unsupported command; expected call, wa, sendfile, or open"})
 				return
 			}
 		}
@@ -1089,6 +1097,27 @@ func main() {
 			os.Exit(1)
 		}
 		query := "sendfile " + args[0] + " " + strings.Join(args[1:], " ")
+		if *dryRun {
+			query += " --dry-run"
+		}
+		orch, err := initOrchestrator(*dataDir)
+		if err != nil {
+			log.Fatalf("Init failed: %v", err)
+		}
+		defer orch.dbMgr.Close()
+		runOneShot(orch, query)
+
+	case "open":
+		openCmd := flag.NewFlagSet("open", flag.ExitOnError)
+		openCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
+		dryRun := openCmd.Bool("dry-run", false, "Resolve app alias/package without launching on device")
+		_ = openCmd.Parse(os.Args[2:])
+		args := openCmd.Args()
+		if len(args) == 0 {
+			fmt.Println("Usage: pihux open <app> [--dry-run]")
+			os.Exit(1)
+		}
+		query := "open " + strings.Join(args, " ")
 		if *dryRun {
 			query += " --dry-run"
 		}

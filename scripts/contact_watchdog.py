@@ -197,9 +197,13 @@ def upsert_local_sqlite(contacts: list[dict]) -> int:
             aliases TEXT DEFAULT '',
             phone TEXT NOT NULL UNIQUE,
             whatsapp TEXT DEFAULT '',
+            whatsapp_phone TEXT DEFAULT '',
             is_primary INTEGER DEFAULT 0
         );
     """)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(contacts);").fetchall()}
+    if "whatsapp_phone" not in cols:
+        conn.execute("ALTER TABLE contacts ADD COLUMN whatsapp_phone TEXT DEFAULT '';")
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_contacts_name ON contacts(name COLLATE NOCASE);"
     )

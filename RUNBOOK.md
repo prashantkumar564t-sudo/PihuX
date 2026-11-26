@@ -10,6 +10,7 @@ Available from any directory in PowerShell (`C:\Users\ASUS\Documents\WindowsPowe
 - `px-call "<target>" [-DryRun]` — Zero-token voice call SOP
 - `px-wa "<target>" "<message>" [-DryRun]` — Zero-token WhatsApp text SOP
 - `px-file "<target>" "<filepath>" [-DryRun]` — Zero-token WhatsApp file SOP
+- `px-open "<app>" [-DryRun]` — Zero-token friendly app launcher SOP (`setting`, `wifi`, `whatsapp`, etc.)
 
 ## 2. Environment Variables (Optional Overrides)
 - `MOBILE_AI_BRIDGE_DIR`: Defaults to `D:\00_WORKSPACE\02_AREAS\system_and_mobile\Mobile_AI_Bridge`

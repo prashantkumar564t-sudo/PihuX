@@ -20,6 +20,12 @@
     - Live: `fast_ctrl.py send-file <target> <filepath>` (or `fast_wa.py <target> --files <filepath>`).
     - Dry-Run (`--dry-run`): Validates local `<filepath>` existence (`os.Stat`), then invokes `fast_wa.py <target> --files <filepath> --dry-run` to resolve contact via `contacts_master.db` without unlocking the phone or sending live files.
   - **Exit Codes:** `0` on success/dry-run match; `1` if file missing, contact lookup fails, or dispatch fails.
+- **Friendly App Launcher (`mobile_open`):**
+  - **SOP Grammar:** `open <app> [--dry-run]` or `/open <app> [--dry-run]`.
+  - **CLI Subcommand:** `pihux open <app> [--dry-run]` or `pihux run "open <app> [--dry-run]"`.
+  - **Worker Invocation:** `fast_ctrl.py open <app> [--dry-run]` (resolves friendly aliases via `wa_ui_driver.resolve_app_target` without launching on device when `--dry-run` is set).
+  - **HTTP API (`POST /api/sop`):** Accepts `{"command": "open", "target": "<app>", "dry_run": true|false}`.
+  - **Exit Codes:** `0` on success/dry-run resolution; `1` on unknown app, launch abort, or foreground verification failure.
 - **Python RPC Worker (`worker/worker.py`):**
   - `run_bridge_script(script_name, args, timeout_sec)` invokes `Mobile_AI_Bridge\.venv\Scripts\python.exe` (or `sys.executable` fallback) for `fast_wa.py` (40s) and `fast_dial.py` (20s).
 
