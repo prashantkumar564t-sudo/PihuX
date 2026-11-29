@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	_ "embed"
@@ -13,13 +14,16 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -33,6 +37,7 @@ import (
 	"pihux/internal/rpc"
 	"pihux/internal/security"
 	"pihux/internal/sop"
+	"pihux/internal/worker"
 )
 
 //go:embed web/index.html
@@ -542,12 +547,23 @@ func getOrCreateAPIToken() string {
 	}
 	buf := make([]byte, 32)
 	if _, err := rand.Read(buf); err != nil {
-		return "pihux-fallback-token"
+		sum := sha256.Sum256([]byte(fmt.Sprintf("%d-%d-%s", os.Getpid(), time.Now().UnixNano(), tokenFile)))
+		return hex.EncodeToString(sum[:])
 	}
 	tok := hex.EncodeToString(buf)
 	_ = os.MkdirAll(filepath.Dir(tokenFile), 0o700)
 	_ = os.WriteFile(tokenFile, []byte(tok+"\n"), 0o600)
 	return tok
+}
+
+func isAuthorizedBearer(r *http.Request) bool {
+	expectedTok := getOrCreateAPIToken()
+	authHdr := r.Header.Get("Authorization")
+	providedTok := ""
+	if strings.HasPrefix(authHdr, "Bearer ") {
+		providedTok = strings.TrimPrefix(authHdr, "Bearer ")
+	}
+	return subtle.ConstantTimeCompare([]byte(providedTok), []byte(expectedTok)) == 1
 }
 
 func checkAndRecordSOPDedup(key string, cooldown time.Duration) bool {
@@ -731,13 +747,7 @@ func newHTTPHandler(o *Orchestrator, peerMgr *bridge.PeerManager) http.Handler {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		expectedTok := getOrCreateAPIToken()
-		authHdr := r.Header.Get("Authorization")
-		providedTok := ""
-		if strings.HasPrefix(authHdr, "Bearer ") {
-			providedTok = strings.TrimPrefix(authHdr, "Bearer ")
-		}
-		if subtle.ConstantTimeCompare([]byte(providedTok), []byte(expectedTok)) != 1 {
+		if !isAuthorizedBearer(r) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUnauthorized)
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": "unauthorized: valid Bearer token required"})
@@ -842,7 +852,7 @@ func newHTTPHandler(o *Orchestrator, peerMgr *bridge.PeerManager) http.Handler {
 		if expectedToken == "" {
 			expectedToken = os.Getenv("PIHUX_AUTH_TOKEN")
 			if expectedToken == "" {
-				expectedToken = "pihux-secret-token"
+				expectedToken = getOrCreateAPIToken()
 			}
 		}
 
@@ -982,6 +992,83 @@ func newHTTPHandler(o *Orchestrator, peerMgr *bridge.PeerManager) http.Handler {
 		_ = json.NewEncoder(w).Encode(resp)
 	}))
 
+	mux.HandleFunc("/api/jobs", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Method {
+		case http.MethodGet:
+			w.Header().Set("Access-Control-Allow-Origin", "*")
+			stats, err := o.dbMgr.GetQueueStats()
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+				return
+			}
+			jobs, err := o.dbMgr.ListRecentJobs(25)
+			if err != nil {
+				w.WriteHeader(http.StatusInternalServerError)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"stats": stats,
+				"jobs":  jobs,
+			})
+		case http.MethodPost:
+			if !isAuthorizedBearer(r) {
+				w.WriteHeader(http.StatusUnauthorized)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "unauthorized: valid Bearer token required"})
+				return
+			}
+			var req struct {
+				TaskType string `json:"task_type"`
+				Payload  string `json:"payload"`
+				Effort   string `json:"effort"`
+				Force    bool   `json:"force"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid JSON payload"})
+				return
+			}
+			job, created, err := o.dbMgr.EnqueueJob(req.TaskType, req.Payload, req.Effort, req.Force)
+			if err != nil {
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+				return
+			}
+			if created {
+				w.WriteHeader(http.StatusCreated)
+			} else {
+				w.WriteHeader(http.StatusOK)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"created": created,
+				"job":     job,
+			})
+		default:
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+		}
+	})
+
+	mux.HandleFunc("/api/brief", enableCORS(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodPost {
+			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		reportPath, content, meta, err := generateMorningBrief(o)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{"error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"report_path": reportPath,
+			"markdown":    content,
+			"meta":        meta,
+		})
+	}))
+
 	if peerMgr != nil {
 		mux.HandleFunc("/api/peer/status", enableCORS(peerMgr.HandlePeerStatusHTTP))
 		mux.HandleFunc("/api/peer/ask", enableCORS(peerMgr.HandlePeerAskHTTP))
@@ -990,17 +1077,30 @@ func newHTTPHandler(o *Orchestrator, peerMgr *bridge.PeerManager) http.Handler {
 	return mux
 }
 
-func runServer(o *Orchestrator, port int) {
+func runServer(o *Orchestrator, port int, workers int) {
+	if workers <= 0 {
+		workers = worker.DefaultWorkers
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	peerMgr := bridge.NewPeerManager("", "", o.dbMgr, func(ctx context.Context, q string) (string, error) {
 		return o.ExecuteQuery(ctx, q, false)
 	})
 	handler := newHTTPHandler(o, peerMgr)
 
 	// Start 30s background peer discovery & escalation sync loop
-	peerMgr.StartBackgroundSync(context.Background(), 30*time.Second)
+	peerMgr.StartBackgroundSync(ctx, 30*time.Second)
+
+	// Start N-worker concurrent job pool with headless Hydrogen executor
+	pool := worker.NewPool(o.dbMgr, worker.PoolConfig{
+		Workers:   workers,
+		AgentExec: worker.NewHydrogenExecutor(),
+	})
+	pool.Start(ctx)
 
 	addr := fmt.Sprintf(":%d", port)
-	fmt.Printf("%s\nStarting PihuX JSON-RPC HTTP Server on http://localhost%s\nWeb UI active at http://localhost%s\nCORS enabled for Web UI & Cloudflare Tunnel.\nSSE stream available at http://localhost%s/stream?trace_id=...\n[INFO] To chat in CLI, open a new terminal and run: pihux chat\n", Banner, addr, addr, addr)
+	fmt.Printf("%s\nStarting PihuX v2.0 Daemon on http://localhost%s (workers=%d)\nWeb UI active at http://localhost%s\nCORS enabled for Web UI & Cloudflare Tunnel.\nSSE stream available at http://localhost%s/stream?trace_id=...\n[INFO] To chat in CLI, open a new terminal and run: pihux chat\n", Banner, addr, workers, addr, addr)
 	server := &http.Server{
 		Addr:         addr,
 		Handler:      handler,
@@ -1008,8 +1108,26 @@ func runServer(o *Orchestrator, port int) {
 		WriteTimeout: 30 * time.Second,
 	}
 
-	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-		log.Fatalf("Server failed: %v", err)
+	errCh := make(chan error, 1)
+	go func() {
+		if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			errCh <- err
+		}
+		close(errCh)
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			log.Fatalf("Server failed: %v", err)
+		}
+	case <-ctx.Done():
+		log.Println("[Daemon] Shutdown signal received, draining workers and HTTP server...")
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_ = server.Shutdown(shutCtx)
+		pool.Wait()
+		log.Println("[Daemon] Clean shutdown complete.")
 	}
 }
 
@@ -1089,7 +1207,7 @@ func main() {
 		defer orch.dbMgr.Close()
 		runChat(orch)
 
-	case "run", "ask":
+	case "run":
 		runCmd := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 		runCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
 		_ = runCmd.Parse(os.Args[2:])
@@ -1308,6 +1426,7 @@ func main() {
 	case "serve":
 		serveCmd := flag.NewFlagSet("serve", flag.ExitOnError)
 		port := serveCmd.Int("port", 8765, "HTTP server port")
+		workers := serveCmd.Int("workers", 4, "Number of concurrent background workers")
 		serveCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
 		_ = serveCmd.Parse(os.Args[2:])
 
@@ -1316,7 +1435,105 @@ func main() {
 			log.Fatalf("Init failed: %v", err)
 		}
 		defer orch.dbMgr.Close()
-		runServer(orch, *port)
+		runServer(orch, *port, *workers)
+
+	case "enqueue":
+		enqCmd := flag.NewFlagSet("enqueue", flag.ExitOnError)
+		taskType := enqCmd.String("type", "shell", "Job task type: shell, backtest, agent, discover, or selfheal")
+		payload := enqCmd.String("payload", "", "Job payload (command, strategy, or prompt)")
+		effort := enqCmd.String("effort", "medium", "Effort level: low, medium, or high")
+		force := enqCmd.Bool("force", false, "Bypass daily idempotency deduplication")
+		enqCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
+		_ = enqCmd.Parse(os.Args[2:])
+
+		if strings.TrimSpace(*payload) == "" && len(enqCmd.Args()) > 0 {
+			*payload = strings.Join(enqCmd.Args(), " ")
+		}
+		tLower := strings.ToLower(strings.TrimSpace(*taskType))
+		if strings.TrimSpace(*payload) == "" && tLower != "backtest" && tLower != "discover" {
+			fmt.Println("Usage: pihux enqueue --type <shell|backtest|agent|discover|selfheal> --payload <str> [--effort low|medium|high] [--force]")
+			os.Exit(1)
+		}
+		orch, err := initOrchestrator(*dataDir)
+		if err != nil {
+			log.Fatalf("Init failed: %v", err)
+		}
+		defer orch.dbMgr.Close()
+		job, created, err := orch.dbMgr.EnqueueJob(*taskType, *payload, *effort, *force)
+		if err != nil {
+			log.Fatalf("Enqueue failed: %v", err)
+		}
+		action := "DEDUPLICATED"
+		if created {
+			action = "ENQUEUED"
+		}
+		fmt.Printf("[%s] id=%d type=%s effort=%s status=%s key=%s\n", action, job.ID, job.TaskType, job.Effort, job.Status, job.IdempotencyKey)
+
+	case "status":
+		stCmd := flag.NewFlagSet("status", flag.ExitOnError)
+		sinceStr := stCmd.String("since", "", "Filter fresh-account token slice from timestamp (e.g. 2026-11-29T10:12:00+05:30)")
+		stCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
+		_ = stCmd.Parse(os.Args[2:])
+		orch, err := initOrchestrator(*dataDir)
+		if err != nil {
+			log.Fatalf("Init failed: %v", err)
+		}
+		defer orch.dbMgr.Close()
+		runStatus(orch, *sinceStr)
+
+	case "start":
+		startCmd := flag.NewFlagSet("start", flag.ExitOnError)
+		port := startCmd.Int("port", 8765, "HTTP server port")
+		workers := startCmd.Int("workers", 4, "Number of concurrent background workers")
+		startCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
+		_ = startCmd.Parse(os.Args[2:])
+		runStartDaemon(*port, *workers, *dataDir)
+
+	case "discover":
+		dCmd := flag.NewFlagSet("discover", flag.ExitOnError)
+		dCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
+		_ = dCmd.Parse(os.Args[2:])
+		enqueueShortcut(*dataDir, "discover", "scan", "medium", false)
+
+	case "backtest":
+		bCmd := flag.NewFlagSet("backtest", flag.ExitOnError)
+		bCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
+		_ = bCmd.Parse(os.Args[2:])
+		enqueueShortcut(*dataDir, "backtest", "run", "medium", false)
+
+	case "check":
+		cCmd := flag.NewFlagSet("check", flag.ExitOnError)
+		cCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
+		_ = cCmd.Parse(os.Args[2:])
+		enqueueShortcut(*dataDir, "shell", `D:\00_WORKSPACE\02_AREAS\delta-quant-pipeline\.venv\Scripts\python.exe -m quant_core.workers.watchdog_worker`, "low", false)
+
+	case "ask":
+		askCmd := flag.NewFlagSet("ask", flag.ExitOnError)
+		effort := askCmd.String("effort", "medium", "Effort level: low, medium, or high")
+		force := askCmd.Bool("force", false, "Bypass daily idempotency deduplication")
+		askCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
+		_ = askCmd.Parse(os.Args[2:])
+		prompt := strings.TrimSpace(strings.Join(askCmd.Args(), " "))
+		if prompt == "" {
+			fmt.Println("Usage: pihux ask \"<prompt>\" [--effort low|medium|high] [--force]")
+			os.Exit(1)
+		}
+		enqueueShortcut(*dataDir, "agent", prompt, *effort, *force)
+
+	case "brief":
+		brCmd := flag.NewFlagSet("brief", flag.ExitOnError)
+		brCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
+		_ = brCmd.Parse(os.Args[2:])
+		orch, err := initOrchestrator(*dataDir)
+		if err != nil {
+			log.Fatalf("Init failed: %v", err)
+		}
+		defer orch.dbMgr.Close()
+		reportPath, content, _, err := generateMorningBrief(orch)
+		if err != nil {
+			log.Fatalf("Brief generation failed: %v", err)
+		}
+		fmt.Printf("[OK] Morning brief written to: %s\n\n%s", reportPath, content)
 
 	case "peer":
 		if len(os.Args) < 3 {
@@ -1507,6 +1724,117 @@ func printGuide() {
 	fmt.Println("Guide file HOW_TO_USE_PIHUX.md not found. Run 'pihux doctor' to check installation.")
 }
 
+func enqueueShortcut(dataDir, taskType, payload, effort string, force bool) {
+	orch, err := initOrchestrator(dataDir)
+	if err != nil {
+		log.Fatalf("Init failed: %v", err)
+	}
+	defer orch.dbMgr.Close()
+	job, created, err := orch.dbMgr.EnqueueJob(taskType, payload, effort, force)
+	if err != nil {
+		log.Fatalf("Enqueue failed: %v", err)
+	}
+	action := "DEDUPLICATED"
+	if created {
+		action = "ENQUEUED"
+	}
+	fmt.Printf("[%s] id=%d type=%s effort=%s status=%s key=%s\n", action, job.ID, job.TaskType, job.Effort, job.Status, job.IdempotencyKey)
+}
+
+func runStartDaemon(port, workers int, dataDir string) {
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	if conn, err := net.DialTimeout("tcp", addr, 350*time.Millisecond); err == nil {
+		_ = conn.Close()
+		fmt.Printf("PihuX v2.0 running on http://%s (%d workers)\n", addr, workers)
+		return
+	}
+	exePath, err := os.Executable()
+	if err != nil {
+		log.Fatalf("Failed to resolve executable path: %v", err)
+	}
+	args := []string{"serve", "--port", strconv.Itoa(port), "--workers", strconv.Itoa(workers)}
+	if dataDir != "" && dataDir != "data" {
+		args = append(args, "--data", dataDir)
+	}
+	cmd := exec.Command(exePath, args...)
+	worker.SetDetachedProcAttr(cmd)
+	if err := cmd.Start(); err != nil {
+		log.Fatalf("Failed to start background daemon: %v", err)
+	}
+	_ = cmd.Process.Release()
+	fmt.Printf("PihuX v2.0 running on http://%s (%d workers)\n", addr, workers)
+}
+
+func parseSinceTimestamp(raw string) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	layouts := []string{
+		time.RFC3339,
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02 15:04:05Z07:00",
+		"2006-01-02 15:04:05",
+		"2006-01-02T15:04:05",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if t, err := time.ParseInLocation(layout, raw, time.Local); err == nil {
+			return t.UTC(), nil
+		}
+	}
+	return time.Time{}, fmt.Errorf("unrecognized --since timestamp %q (use YYYY-MM-DD HH:MM:SS+05:30 or RFC3339)", raw)
+}
+
+func runStatus(o *Orchestrator, sinceRaw string) {
+	stats, err := o.dbMgr.GetQueueStats()
+	if err != nil {
+		log.Fatalf("Status failed: %v", err)
+	}
+	fmt.Println("==================================================================")
+	fmt.Println(" PihuX v2.0 Autonomous Queue & Worker Status")
+	fmt.Println("==================================================================")
+	fmt.Printf("  %-14s %d\n", "PENDING:", stats.CountsByStatus[db.JobStatusPending])
+	fmt.Printf("  %-14s %d\n", "RUNNING:", stats.CountsByStatus[db.JobStatusRunning])
+	fmt.Printf("  %-14s %d\n", "DONE:", stats.CountsByStatus[db.JobStatusDone])
+	fmt.Printf("  %-14s %d\n", "FAILED:", stats.CountsByStatus[db.JobStatusFailed])
+	fmt.Printf("  %-14s %d\n", "QUARANTINED:", stats.CountsByStatus[db.JobStatusQuarantined])
+	fmt.Printf("  %-14s %d\n", "TOTAL JOBS:", stats.TotalJobs)
+	fmt.Printf("  %-14s %d\n", "TODAY TOKENS:", stats.TodayTokensUsed)
+	if len(stats.ActiveBreakers) == 0 {
+		fmt.Println("  ACTIVE BREAKERS: 0")
+	} else {
+		fmt.Printf("  ACTIVE BREAKERS: %d\n", len(stats.ActiveBreakers))
+		for _, cb := range stats.ActiveBreakers {
+			fmt.Printf("    - %s (fails=%d, cooldown_until=%s)\n", cb.ErrorSig, cb.FailCount, cb.CooldownUntil)
+		}
+	}
+
+	if strings.TrimSpace(sinceRaw) != "" {
+		sinceUTC, parseErr := parseSinceTimestamp(sinceRaw)
+		if parseErr != nil {
+			log.Fatalf("Invalid --since: %v", parseErr)
+		}
+		slice, sErr := o.dbMgr.GetStatsSince(sinceUTC)
+		if sErr != nil {
+			log.Fatalf("Since stats failed: %v", sErr)
+		}
+		fmt.Println("------------------------------------------------------------------")
+		fmt.Printf(" Unified All-Time History: %d jobs (%d tokens) | %d ledger reqs (%d tokens)\n",
+			slice.AllTimeJobs, slice.AllTimeJobTokens, slice.AllTimeLedgerReqs, slice.AllTimeLedgerTokens)
+		fmt.Printf(" Fresh Slice (>= %s):\n", sinceRaw)
+		fmt.Printf("   Jobs: %d (%d tokens) | Ledger Reqs: %d (%d tokens) | Combined: %d tokens\n",
+			slice.SliceJobs, slice.SliceJobTokens, slice.SliceLedgerReqs, slice.SliceLedgerTokens,
+			slice.SliceJobTokens+slice.SliceLedgerTokens)
+		if len(slice.ByTaskType) > 0 {
+			for _, tt := range slice.ByTaskType {
+				fmt.Printf("   - %-10s count=%d done=%d failed=%d tokens=%d\n",
+					tt.TaskType, tt.Count, tt.Done, tt.Failed, tt.TokensUsed)
+			}
+		} else {
+			fmt.Println("   - No jobs recorded in fresh window yet.")
+		}
+	}
+	fmt.Println("==================================================================")
+}
+
 func printUsage() {
 	fmt.Print(Banner)
 	fmt.Println("Usage:")
@@ -1526,5 +1854,13 @@ func printUsage() {
 	fmt.Println("  pihux peer status                   Inspect peer bridge connection & latency to mobile/laptop")
 	fmt.Println("  pihux peer ask \"<query>\"            Send query over authenticated bridge to active peer node")
 	fmt.Println("  pihux peer sync                     Synchronize offline queued outbound escalation requests")
-	fmt.Println("  pihux serve --port 8765             Start CORS-enabled JSON-RPC HTTP server & SSE stream")
+	fmt.Println("  pihux start                         Start headless daemon silently on :8765 (4 workers)")
+	fmt.Println("  pihux status                        Show queue counts, circuit breakers & daily tokens")
+	fmt.Println("  pihux check                         Enqueue 0-token Data Vault watchdog health check")
+	fmt.Println("  pihux discover                      Enqueue 0-token DuckDB market anomaly scan")
+	fmt.Println("  pihux backtest                      Enqueue 0-token strategy dropzone walk-forward sweep")
+	fmt.Println("  pihux ask \"<prompt>\"                Enqueue headless Hydrogen agent task")
+	fmt.Println("  pihux brief                         Generate 0-token daily morning brief in 03_GOLD/daily_runs")
+	fmt.Println("  pihux serve --port 8765 --workers 4 Run HTTP server & 4-worker pool in foreground")
+	fmt.Println("  pihux enqueue --type <t> \"<payload>\" Enqueue custom job (shell|backtest|agent|discover|selfheal)")
 }

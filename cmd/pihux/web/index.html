@@ -346,6 +346,21 @@
       </div>
     </div>
 
+    <!-- Autonomous Worker Pool & Morning Brief -->
+    <div class="card">
+      <div class="card-title">
+        <span>Autonomous Worker Pool (v2.0)</span>
+        <span class="badge" style="background: rgba(88, 166, 255, 0.15); color: var(--accent);">4-Worker SQLite WAL</span>
+      </div>
+      <div id="workerStatsBar" style="font-size: 13px; color: var(--text-muted); margin-bottom: 10px;">Loading queue stats...</div>
+      <div class="quick-actions" style="margin-bottom: 12px;">
+        <div class="quick-chip" onclick="enqueueQuickJob('shell', 'D:\\00_WORKSPACE\\02_AREAS\\delta-quant-pipeline\\.venv\\Scripts\\python.exe -m quant_core.workers.watchdog_worker', 'low')">🛡️ Run Watchdog</div>
+        <div class="quick-chip" onclick="enqueueQuickJob('discover', 'daily_scan', 'medium')">🔭 Run Discovery</div>
+        <div class="quick-chip" onclick="generateBriefUI()">📰 Generate Brief</div>
+      </div>
+      <div id="recentJobsList" style="font-family: monospace; font-size: 12px; color: var(--text-muted); max-height: 140px; overflow-y: auto;"></div>
+    </div>
+
     <!-- Live Telemetry & Terminal Log -->
     <div class="card terminal-container">
       <div class="terminal-header">
@@ -404,6 +419,50 @@
     }
     setInterval(checkHealth, 5000);
     checkHealth();
+
+    async function refreshJobs() {
+      try {
+        const res = await fetch('/api/jobs');
+        if (!res.ok) return;
+        const data = await res.json();
+        const c = (data.stats && data.stats.counts_by_status) || {};
+        const tok = (data.stats && data.stats.today_tokens_used) || 0;
+        document.getElementById('workerStatsBar').innerText =
+          `PENDING: ${c.PENDING || 0} | RUNNING: ${c.RUNNING || 0} | DONE: ${c.DONE || 0} | FAILED: ${c.FAILED || 0} | TODAY TOKENS: ${tok}`;
+        const listEl = document.getElementById('recentJobsList');
+        const jobs = data.jobs || [];
+        listEl.innerHTML = jobs.slice(0, 6).map(j =>
+          `<div>#${j.id} [${escapeHtml(j.task_type)}] <b>${escapeHtml(j.status)}</b> (${escapeHtml(j.effort)}) tok=${j.tokens_used} ${j.report_path ? '→ ' + escapeHtml(j.report_path) : ''}</div>`
+        ).join('') || '<div>No jobs recorded yet.</div>';
+      } catch (e) {}
+    }
+    setInterval(refreshJobs, 5000);
+    refreshJobs();
+
+    async function enqueueQuickJob(taskType, payload, effort) {
+      try {
+        const res = await fetch('/api/jobs', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ task_type: taskType, payload: payload, effort: effort, force: true })
+        });
+        const data = await res.json();
+        logToTerminal(`enqueue ${taskType}`, JSON.stringify(data, null, 2), 0);
+        refreshJobs();
+      } catch (err) {
+        logToTerminal(`enqueue ${taskType}`, 'Error: ' + err.message, 0);
+      }
+    }
+
+    async function generateBriefUI() {
+      try {
+        const res = await fetch('/api/brief');
+        const data = await res.json();
+        logToTerminal('pihux brief', `Report: ${data.report_path}\n\n${data.markdown || ''}`, 0);
+      } catch (err) {
+        logToTerminal('pihux brief', 'Error: ' + err.message, 0);
+      }
+    }
 
     function logToTerminal(query, response, latencyMs = 0) {
       const time = new Date().toLocaleTimeString();

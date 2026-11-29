@@ -143,3 +143,53 @@ func TestHTTPDashboardAndAPIs(t *testing.T) {
 		t.Fatalf("expected dry-run mock wa output, got %q", summary)
 	}
 }
+
+func TestPOSTAPIJobsAuthAndNoHardcodedFallbacks(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("PIHUX_API_TOKEN", "test-jobs-bearer-token")
+
+	orch, err := initOrchestrator(tmpDir)
+	if err != nil {
+		t.Fatalf("initOrchestrator failed: %v", err)
+	}
+	defer orch.dbMgr.Close()
+
+	srv := httptest.NewServer(newHTTPHandler(orch, nil))
+	defer srv.Close()
+
+	jobPayload := []byte(`{"task_type":"shell","payload":"echo auth_test","effort":"low"}`)
+
+	// 1. Unauthenticated POST /api/jobs -> 401 Unauthorized, no wildcard CORS
+	unauthResp, err := http.Post(srv.URL+"/api/jobs", "application/json", bytes.NewReader(jobPayload))
+	if err != nil {
+		t.Fatalf("unauth POST /api/jobs failed: %v", err)
+	}
+	unauthResp.Body.Close()
+	if unauthResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 Unauthorized on unauth POST /api/jobs, got %d", unauthResp.StatusCode)
+	}
+	if cors := unauthResp.Header.Get("Access-Control-Allow-Origin"); cors == "*" {
+		t.Fatalf("expected no wildcard CORS on POST /api/jobs, got %q", cors)
+	}
+
+	// 2. Authenticated POST /api/jobs -> 201 Created
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/jobs", bytes.NewReader(jobPayload))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer test-jobs-bearer-token")
+	authResp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("auth POST /api/jobs failed: %v", err)
+	}
+	authResp.Body.Close()
+	if authResp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 Created on auth POST /api/jobs, got %d", authResp.StatusCode)
+	}
+
+	// 3. Verify getOrCreateAPIToken never returns static fallback literals
+	t.Setenv("PIHUX_API_TOKEN", "")
+	t.Setenv("PIHUX_TOKEN_FILE", tmpDir+"\\.pihux_token")
+	tok := getOrCreateAPIToken()
+	if tok == "" || tok == "pihux-fallback-token" || tok == "pihux-secret-token" {
+		t.Fatalf("unexpected static fallback token: %q", tok)
+	}
+}

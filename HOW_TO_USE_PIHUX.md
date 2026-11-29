@@ -114,7 +114,7 @@ pihux ask "whatsapp Papa saying please call me when free"
 ### WhatsApp Document / File Delivery
 ```powershell
 # Delivers PDF/Doc to WhatsApp contact:
-pihux ask "send file C:\Users\ASUS\projects\pihux\HOW_TO_USE_PIHUX.md to Manoj Bhaiya on whatsapp"
+pihux ask "send file D:\00_WORKSPACE\02_AREAS\pihux\HOW_TO_USE_PIHUX.md to Manoj Bhaiya on whatsapp"
 ```
 
 ### Phone Call / Dialer
@@ -203,7 +203,7 @@ PihuX includes an integrated SQLite FTS5 file search engine and code surgery too
 
 ```powershell
 # Index project or system directories into brain.db:
-pihux index C:\Users\ASUS\projects\pihux C:\Users\ASUS\Documents
+pihux index D:\00_WORKSPACE\02_AREAS\pihux C:\Users\ASUS\Documents
 
 # Search files instantly (<5ms BM25 ranking):
 pihux find "router"

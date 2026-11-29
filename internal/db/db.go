@@ -85,6 +85,7 @@ type DBManager struct {
 	dataDir       string
 	reclaimCancel context.CancelFunc
 	reclaimWg     sync.WaitGroup
+	jobsMu        sync.Mutex
 	initOnce      sync.Once
 	initErr       error
 }
@@ -302,6 +303,10 @@ func (m *DBManager) initSchemas() error {
 
 	if err := m.initFileIndexSchemaInternal(); err != nil {
 		return fmt.Errorf("file index schema error: %w", err)
+	}
+
+	if err := m.initJobsSchemaInternal(); err != nil {
+		return fmt.Errorf("jobs schema error: %w", err)
 	}
 
 	return nil
