@@ -1,5 +1,18 @@
 # PihuX — Progress Log
 
+## 2026-11-29 14:22 IST — Stale Artifacts & Obsolete Data Cleanup (~31.7 MB Freed)
+### Completed
+- **Cleaned Obsolete Stale Items:**
+  - Deleted `D:\00_WORKSPACE\02_AREAS\pihux\data\` (~15.75 MB, stale 11/21 DB copy missing `jobs` schema; true active DB is `C:\Users\ASUS\.pihux\data\brain.db`).
+  - Deleted unused legacy batch files [dial.bat](file:///D:/00_WORKSPACE/02_AREAS/pihux/dial.bat) (0 B) and `dist\dial.bat` (24 B), superseded by `px-call` / `pihux call`.
+  - Deleted stale pre-built mobile binaries `dist\pihux-termux-arm64` (11.31 MB) and `dist\pihux-mobile-offline.zip` (4.56 MB). Build scripts (`build.ps1`, `build.sh`, `scripts/build_mobile_bundle.py`, `setup_termux.sh`) remain preserved in repo.
+  - Committed tracked file cleanup to Git (`[main dd88693] chore(cleanup): remove stale root dial.bat`).
+- **Verification & Integrity:**
+  - Active database `C:\Users\ASUS\.pihux\data\brain.db` (16,482,304 bytes) verified intact and active.
+  - Daemon on port `:8765` verified healthy (`status: healthy`, `version: 1.1.0`, `uptime: 3h12m`, `adb_connected: true`).
+  - Queue status verified healthy via `dist\pihux.exe status` (`PENDING: 0`, `RUNNING: 0`, `DONE: 4`, `FAILED: 1`, `ACTIVE BREAKERS: 0`).
+- **Operational Rule:** `backtest` / `pihux-quant` remains strictly **ON HOLD**.
+
 ## 2026-11-29 13:03 IST — `auto_janitor.py` Safe Hygiene Upgrade & First Live Run
 ### Completed
 - **Upgraded [auto_janitor.py](file:///D:/00_WORKSPACE/02_AREAS/System_Maintenance_&_Sync/auto_janitor.py) (backup: [auto_janitor.py.bak](file:///D:/00_WORKSPACE/02_AREAS/System_Maintenance_&_Sync/auto_janitor.py.bak)):**
