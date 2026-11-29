@@ -1439,7 +1439,7 @@ func main() {
 
 	case "enqueue":
 		enqCmd := flag.NewFlagSet("enqueue", flag.ExitOnError)
-		taskType := enqCmd.String("type", "shell", "Job task type: shell, backtest, agent, discover, or selfheal")
+		taskType := enqCmd.String("type", "shell", "Job task type: shell, agent, discover, or selfheal")
 		payload := enqCmd.String("payload", "", "Job payload (command, strategy, or prompt)")
 		effort := enqCmd.String("effort", "medium", "Effort level: low, medium, or high")
 		force := enqCmd.Bool("force", false, "Bypass daily idempotency deduplication")
@@ -1450,8 +1450,8 @@ func main() {
 			*payload = strings.Join(enqCmd.Args(), " ")
 		}
 		tLower := strings.ToLower(strings.TrimSpace(*taskType))
-		if strings.TrimSpace(*payload) == "" && tLower != "backtest" && tLower != "discover" {
-			fmt.Println("Usage: pihux enqueue --type <shell|backtest|agent|discover|selfheal> --payload <str> [--effort low|medium|high] [--force]")
+		if strings.TrimSpace(*payload) == "" && tLower != "discover" {
+			fmt.Println("Usage: pihux enqueue --type <shell|agent|discover|selfheal> --payload <str> [--effort low|medium|high] [--force]")
 			os.Exit(1)
 		}
 		orch, err := initOrchestrator(*dataDir)
@@ -1494,12 +1494,6 @@ func main() {
 		dCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
 		_ = dCmd.Parse(os.Args[2:])
 		enqueueShortcut(*dataDir, "discover", "scan", "medium", false)
-
-	case "backtest":
-		bCmd := flag.NewFlagSet("backtest", flag.ExitOnError)
-		bCmd.StringVar(dataDir, "data", "data", "Path to SQLite database directory")
-		_ = bCmd.Parse(os.Args[2:])
-		enqueueShortcut(*dataDir, "backtest", "run", "medium", false)
 
 	case "check":
 		cCmd := flag.NewFlagSet("check", flag.ExitOnError)
@@ -1858,9 +1852,8 @@ func printUsage() {
 	fmt.Println("  pihux status                        Show queue counts, circuit breakers & daily tokens")
 	fmt.Println("  pihux check                         Enqueue 0-token Data Vault watchdog health check")
 	fmt.Println("  pihux discover                      Enqueue 0-token DuckDB market anomaly scan")
-	fmt.Println("  pihux backtest                      Enqueue 0-token strategy dropzone walk-forward sweep")
 	fmt.Println("  pihux ask \"<prompt>\"                Enqueue headless Hydrogen agent task")
 	fmt.Println("  pihux brief                         Generate 0-token daily morning brief in 03_GOLD/daily_runs")
 	fmt.Println("  pihux serve --port 8765 --workers 4 Run HTTP server & 4-worker pool in foreground")
-	fmt.Println("  pihux enqueue --type <t> \"<payload>\" Enqueue custom job (shell|backtest|agent|discover|selfheal)")
+	fmt.Println("  pihux enqueue --type <t> \"<payload>\" Enqueue custom job (shell|agent|discover|selfheal)")
 }

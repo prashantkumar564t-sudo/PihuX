@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -138,8 +137,6 @@ func (p *Pool) executeJob(parentCtx context.Context, workerID string, job *db.Jo
 	switch strings.ToLower(strings.TrimSpace(job.TaskType)) {
 	case "shell":
 		outputJSON, execErr = runShellTask(jobCtx, workerID, job.Payload)
-	case "backtest":
-		outputJSON, execErr = runBacktestTask(jobCtx, workerID)
 	case "discover":
 		outputJSON, reportPath, tokensUsed, execErr = p.runDiscoverTask(jobCtx, workerID, job)
 	case "selfheal":
@@ -193,25 +190,6 @@ func runShellTask(ctx context.Context, workerID, payload string) (string, error)
 	res := map[string]any{
 		"worker_id": workerID,
 		"exit_code": exitCode,
-		"output":    compressed,
-	}
-	if err != nil {
-		res["error"] = err.Error()
-	}
-	return mustJSON(res), err
-}
-
-func runBacktestTask(ctx context.Context, workerID string) (string, error) {
-	pyExe := strings.TrimSpace(os.Getenv("PIHUX_QUANT_PYTHON"))
-	if pyExe == "" {
-		pyExe = DefaultQuantPython
-	}
-	cmd := exec.CommandContext(ctx, pyExe, "-m", "quant_core.workers.dropzone_worker", "--once")
-	outBytes, err := cmd.CombinedOutput()
-	compressed := TruncateLastLines(string(outBytes), DefaultMaxLogLines)
-
-	res := map[string]any{
-		"worker_id": workerID,
 		"output":    compressed,
 	}
 	if err != nil {

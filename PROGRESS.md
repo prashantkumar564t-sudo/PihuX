@@ -1,5 +1,22 @@
 # PihuX — Progress Log
 
+## 2026-11-29 14:58 IST — Retired `backtest` & `pihux-quant` from Active Runtime & Profiles
+### Completed
+- **PowerShell Profiles Cleaned:**
+  - Removed `function pihux-quant` from both `C:\Users\ASUS\Documents\PowerShell\Microsoft.PowerShell_profile.ps1` and `C:\Users\ASUS\Documents\WindowsPowerShell\Microsoft.PowerShell_profile.ps1`.
+- **Database Sanitized (`~/.pihux/data/brain.db`):**
+  - Purged failed `backtest` job (`id=3`) and associated circuit breaker (`backtest:acba25512100`).
+  - Active jobs count: `4` (`DONE: 4`, `FAILED: 0`, `ACTIVE BREAKERS: 0`).
+- **Go Orchestrator & Worker Pool Decoupled ([main.go](file:///D:/00_WORKSPACE/02_AREAS/pihux/cmd/pihux/main.go), [pool.go](file:///D:/00_WORKSPACE/02_AREAS/pihux/internal/worker/pool.go)):**
+  - Removed `backtest` subcommand from CLI parser and help documentation.
+  - Removed `case "backtest"` and `runBacktestTask()` from worker pool.
+  - Rebuilt `dist\pihux.exe` (12.11 MB, stripped `-s -w`) and synced to `C:\Users\ASUS\.gemini\antigravity\bin\pihux.exe`.
+- **Daemon Verified:**
+  - Restarted `:8765` background daemon cleanly via `PihuX_Background_Daemon`.
+  - Verified `GET /api/health` (`status: healthy`, `adb_connected: true`, `version: 1.1.0`).
+  - Verified `pihux status`: `PENDING: 0`, `RUNNING: 0`, `DONE: 4`, `FAILED: 0`, `ACTIVE BREAKERS: 0`.
+- **Operational State:** All normal work (`agent`, `shell`, `discover`, `selfheal`, `status`, `brief`, mobile SOPs) 100% intact with zero failed jobs or broken breakers.
+
 ## 2026-11-29 14:22 IST — Stale Artifacts & Obsolete Data Cleanup (~31.7 MB Freed)
 ### Completed
 - **Cleaned Obsolete Stale Items:**
