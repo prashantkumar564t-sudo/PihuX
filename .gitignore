@@ -53,3 +53,6 @@ scratch/
 jobs_state.json
 contacts*.json
 mob_ip.txt
+# Added by git_fleet_sync.py hygiene guard
+*.parquet
+*.csv.gz

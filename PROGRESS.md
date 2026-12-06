@@ -1,5 +1,25 @@
 # PihuX — Progress Log
 
+## 2026-11-29 19:02 IST — Mobile Termux Database Archival (`options_microstructure` 13GB + `telemetry_1m` 53MB), Max-Compression & Google Drive Upload
+### Completed
+- **Termux Live Snapshot & Verification (Zero Interruption):**
+  - Audited `options_radar` (PID `17333`) cadence: polling `1,020` options every 5 seconds inside scheduled IST windows (`09:15-12:00` and `14:00-17:15 IST`), logging 43.4 million records into `13 GB` SQLite DB since Nov 17.
+  - Successfully synced snapshot at window completion (`17:16:43 IST`, `2,312 scans, 2,350,348 records logged`) during idle sleep without killing daemon.
+  - Generated point-in-time snapshot `options_microstructure_20261129.db` (`14,013,104,128 bytes` / `13.051 GB`) with live WAL cleanly merged, verified via `PRAGMA quick_check;` (`ok`).
+  - Generated clean copy `telemetry_1m_20261129.db` (`55,009,280 bytes` / `52.46 MB`), verified via `PRAGMA quick_check;` (`ok`).
+- **Network Transfer & Byte Matching (`scp -C`):**
+  - Transferred both databases from Termux to `D:\00_WORKSPACE\_TEMP_ARCHIVE\` over OpenSSH.
+  - Verified exact single-byte match on laptop (`14,013,104,128 bytes`).
+  - Immediately purged `~/tmp_archive_stage` on Termux, restoring `/data` free space back to `46 GB Available`.
+- **Maximum Gzip Compression (`.tar.gz` with `gzip -9`):**
+  - `telemetry_1m_20261129.db`: `52.46 MB` → `14.922 MB` (**71.55% reduction**).
+  - `options_microstructure_20261129.db`: `13.051 GB` → `4.490 GB` (**65.59% reduction**).
+- **Google Drive Ingestion & Cleanup:**
+  - Uploaded both archives to `gdrive:00_MASTER_WORKSPACE/02_DATA/Termux_Archives/` using `rclone copy --checksum`.
+  - Verified remote file sizes and existence via `rclone lsjson` (`1L_ERPJN68dCPOKBvdf1exjgaBrh-3Fzj` and `13-KIKVS_745g636KJXslVzWsojv1R6fJ`).
+  - Purged `D:\00_WORKSPACE\_TEMP_ARCHIVE\` completely, restoring `D:` drive back to `29.17 GB free`.
+- **Daemon Restored:** `:8765` background orchestrator daemon verified healthy (`status: healthy`, `version: 1.1.0`).
+
 ## 2026-11-29 14:58 IST — Retired `backtest` & `pihux-quant` from Active Runtime & Profiles
 ### Completed
 - **PowerShell Profiles Cleaned:**
